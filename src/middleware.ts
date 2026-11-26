@@ -2,7 +2,7 @@
 import type { PrinceRequest } from "./prince";
 import type { z } from "zod";
 import { createHmac, randomUUID } from "node:crypto";
-import { extname, normalize, resolve } from "node:path";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { readFile } from "node:fs/promises";
 
 // Optional runtime deps are lazy-loaded so a plain `npm install princejs` stays
@@ -709,15 +709,20 @@ const MIME_TYPES: Record<string, string> = {
 // Portable static file serving using node:fs — works under Bun, Node, Deno, and
 // Cloudflare's Node compat. Bun.file is bun-only; fs keeps this cross-runtime.
 export const serveStatic = (root: string) => {
-  const base = normalizePath(root);
+  const base = resolve(root);
   return async (req: PrinceRequest, next: Next) => {
     if (req.method !== "GET" && req.method !== "HEAD") return next();
-    const pathname = decodeURIComponent(extractPathname(req.url));
-    const filePath = normalizePath(pathname);
+    let pathname = "/";
+    try {
+      pathname = decodeURIComponent(extractPathname(req.url));
+    } catch {
+      return next();
+    }
+    const filePath = resolve(base, "." + pathname);
     // Guard against path traversal ("/../secret.txt" must stay inside root).
-    if (!filePath.startsWith(base)) return next();
+    if (filePath !== base && !filePath.startsWith(base + sep)) return next();
 
-    for (const candidate of [filePath, filePath + "/index.html"]) {
+    for (const candidate of [filePath, join(filePath, "index.html")]) {
       try {
         const content = await readFile(candidate);
         if (content !== undefined) {

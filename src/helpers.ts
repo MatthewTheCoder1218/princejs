@@ -2,18 +2,35 @@
 import type { PrinceRequest } from "./prince";
 
 // === CACHE ===
-// 🚀 PERFORMANCE: Fixed cache key to normalize URLs and prevent collision
-export const cache = (ttl: number) => {
-  const store: Record<string, { data: any; exp: number }> = {};
-  return (handler: any) => async (req: PrinceRequest) => {
-    // Normalize cache key: use only pathname to avoid query param issues
+export const cache = (ttl: number, options?: { maxEntries?: number; key?: (req: PrinceRequest) => string }) => {
+  const store = new Map<string, { data: any; exp: number }>();
+  const maxEntries = options?.maxEntries ?? 1000;
+  const keyFn = options?.key ?? ((req: PrinceRequest) => {
     const url = new URL(req.url);
-    const key = url.pathname;
+    return `${req.method}:${url.pathname}${url.search}`;
+  });
+
+  const prune = (now: number) => {
+    for (const [k, v] of store) {
+      if (v.exp <= now) store.delete(k);
+    }
+    while (store.size > maxEntries) {
+      const first = store.keys().next().value;
+      if (first === undefined) break;
+      store.delete(first);
+    }
+  };
+
+  return (handler: any) => async (req: PrinceRequest) => {
+    const key = keyFn(req);
     const now = Date.now();
-    if (store[key]?.exp > now) return store[key].data;
+    const cached = store.get(key);
+    if (cached && cached.exp > now) return cached.data;
+    if (cached) store.delete(key);
+
     const data = await handler(req);
-    store[key] = { data, exp: now + ttl * 1000 };
-    setTimeout(() => delete store[key], ttl * 1000 + 1000);
+    if (store.size >= maxEntries) prune(now);
+    store.set(key, { data, exp: now + ttl * 1000 });
     return data;
   };
 };
@@ -49,14 +66,13 @@ export const email = async (to: string, subject: string, html: string) => {
 };
 
 // === UPLOAD ===
-// 🔒 FIXED: Added file size and type validation
-export const upload = (options?: { maxSize?: number; allowedTypes?: string[] }) => {
+export const upload = (options?: { maxSize?: number; allowedTypes?: string[]; field?: string }) => {
   const maxSize = options?.maxSize ?? 5242880; // 5MB
   const allowedTypes = options?.allowedTypes ?? ['image/jpeg', 'image/png', 'application/pdf'];
-  
+  const field = options?.field ?? 'file';
+
   return async (req: PrinceRequest) => {
     try {
-      // Check if it's a multipart request
       const contentType = req.headers.get('content-type') || '';
       if (!contentType.includes('multipart/form-data')) {
         return new Response(
@@ -66,40 +82,42 @@ export const upload = (options?: { maxSize?: number; allowedTypes?: string[] }) 
       }
 
       const formData = await req.formData();
-      const file = formData.get('file');
-      
+      const file = formData.get(field);
+
       if (!file || !(file instanceof File)) {
         return new Response(
           JSON.stringify({ error: 'No file provided or invalid file' }),
           { status: 400, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      
-      // 🔒 Validate file size
+
       if (file.size > maxSize) {
         return new Response(
           JSON.stringify({ error: `File too large. Max size: ${maxSize / 1024 / 1024}MB` }),
           { status: 413, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      
-      // 🔒 Validate file type
+
       if (!allowedTypes.includes(file.type)) {
         return new Response(
           JSON.stringify({ error: `File type not allowed. Allowed types: ${allowedTypes.join(', ')}` }),
           { status: 415, headers: { 'Content-Type': 'application/json' } }
         );
       }
-      
-      // Return file info
-      const fileInfo = {
+
+      req.files = { ...(req.files ?? {}), [field]: file };
+      const fields: Record<string, string> = {};
+      for (const [k, v] of formData.entries()) {
+        if (typeof v === 'string') fields[k] = v;
+      }
+      req.parsedBody = { ...(req.parsedBody ?? {}), ...fields };
+
+      return new Response(JSON.stringify({
         name: file.name,
         size: file.size,
         type: file.type,
         lastModified: file.lastModified,
-      };
-      
-      return new Response(JSON.stringify(fileInfo), {
+      }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' }
       });
@@ -107,7 +125,7 @@ export const upload = (options?: { maxSize?: number; allowedTypes?: string[] }) 
       console.error('Upload error:', error);
       return new Response(
         JSON.stringify({ error: 'Upload failed' }),
-        { 
+        {
           status: 500,
           headers: { 'Content-Type': 'application/json' }
         }

@@ -6,7 +6,9 @@ import { cache, email, upload, sse, stream } from "../src/helpers";
 import { openapi, cron } from "../src/scheduler";
 import { db } from "../src/db";
 import { Html, Head, Body, H1, P, render, Div } from '../src/jsx';
-import { unlink } from "fs/promises";
+import { unlink, mkdtemp, mkdir, writeFile, rm } from "fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { toVercel } from "../src/adapters/vercel";
 import { toWorkers } from "../src/adapters/cloudflare";
 import { toDeno } from "../src/adapters/deno";
@@ -3958,16 +3960,34 @@ describe("Middleware - IP Restriction", () => {
 // ==========================================
 
 describe("Middleware - serveStatic", () => {
-  test("serveStatic() returns 404 equivalent for missing files", async () => {
+  test("serveStatic() serves files and prevents traversal", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "prince-static-"));
+    await writeFile(join(dir, "hello.txt"), "hello static");
+    await mkdir(join(dir, "nested"), { recursive: true });
+    await writeFile(join(dir, "nested", "index.html"), "<h1>nested</h1>");
+
     const app = prince();
-    app.use(serveStatic("./nonexistent-dir"));
+    app.use(serveStatic(dir));
     app.get("/fallback", () => ({ fallback: true }));
 
-    // Missing file falls through to next route
-    const res = await app.fetch(new Request("http://localhost/fallback"));
-    expect(res.status).toBe(200);
-    const data = await res.json();
-    expect(data.fallback).toBe(true);
+    const fileRes = await app.fetch(new Request("http://localhost/hello.txt"));
+    expect(fileRes.status).toBe(200);
+    expect(await fileRes.text()).toBe("hello static");
+
+    const indexRes = await app.fetch(new Request("http://localhost/nested/"));
+    expect(indexRes.status).toBe(200);
+    expect(await indexRes.text()).toContain("nested");
+
+    const traversalRes = await app.fetch(new Request("http://localhost/../package.json"));
+    expect(traversalRes.status).toBe(404);
+
+    const missRes = await app.fetch(new Request("http://localhost/missing.txt"));
+    expect(missRes.status).toBe(404);
+
+    const fallbackRes = await app.fetch(new Request("http://localhost/fallback"));
+    expect((await fallbackRes.json()).fallback).toBe(true);
+
+    await rm(dir, { recursive: true, force: true });
   });
 
   test("serveStatic() does not intercept non-GET methods", async () => {

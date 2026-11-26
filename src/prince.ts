@@ -978,14 +978,28 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
         const trimmed = pn.slice(0, -1) + (search ? `?${search}` : "");
         return new Response(null, { status: trim.__trimTrailingSlash, headers: { Location: trimmed } });
       }
-      if (this.notFoundHandler) {
-        const res = await this.notFoundHandler(r);
-        if (res instanceof Response) return res;
-        if (typeof res === "string") return new Response(res, { status: 404 });
-        if (res instanceof Uint8Array) return new Response(res, { status: 404 });
-        return this.json(res, 404);
-      }
-      return this.json({ error: "Not Found" }, 404);
+
+      const notFound = async (): Promise<Response> => {
+        if (this.notFoundHandler) {
+          const res = await this.notFoundHandler(r);
+          if (res instanceof Response) return res;
+          if (typeof res === "string") return new Response(res, { status: 404 });
+          if (res instanceof Uint8Array) return new Response(res, { status: 404 });
+          return this.json(res, 404);
+        }
+        return this.json({ error: "Not Found" }, 404);
+      };
+
+      if (this.middlewares.length === 0) return notFound();
+      let i = 0;
+      const next = async (): Promise<Response> => {
+        while (i < this.middlewares.length) {
+          const result = await this.middlewares[i++](r, next);
+          if (result instanceof Response) return result;
+        }
+        return notFound();
+      };
+      return next();
     }
 
     if (routeMatch.allowedMethods && !routeMatch.handler) {
