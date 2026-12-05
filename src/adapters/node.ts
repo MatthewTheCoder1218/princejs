@@ -29,6 +29,8 @@
  * app.listen(3000);
  */
 
+import { Readable } from "node:stream";
+
 export type PrinceApp = { fetch(request: Request): Promise<Response> };
 
 /**
@@ -50,31 +52,47 @@ export function toNode(
       const host = req.headers["x-forwarded-host"] || req.headers.host || "localhost";
       const url = new URL(req.url || "/", `${protocol}://${host}`);
 
-      // Read the body if it exists
-      let body: string | undefined;
+      // Read the body if it exists (as bytes so binary uploads survive)
+      let body: Buffer | undefined;
       if (req.method !== "GET" && req.method !== "HEAD") {
-        body = await new Promise<string>((resolve) => {
-          let data = "";
-          req.on("data", (chunk: Buffer) => {
-            data += chunk.toString();
-          });
-          req.on("end", () => resolve(data));
+        const chunks: Buffer[] = [];
+        body = await new Promise<Buffer>((resolve) => {
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => resolve(Buffer.concat(chunks)));
         });
+        if (body.length === 0) body = undefined;
       }
 
       // Create a Web Request from Node.js request
       const webRequest = new Request(url.toString(), {
         method: req.method,
         headers: req.headers,
-        body: body && body.length > 0 ? body : undefined,
+        body,
       });
 
       // Get the response from the Prince app
       const webResponse = await app.fetch(webRequest);
 
-      // Convert the Web Response to Node.js response
-      res.writeHead(webResponse.status, Object.fromEntries(webResponse.headers));
-      res.end(await webResponse.text());
+      // Convert the Web Response to Node.js response (binary + streaming safe)
+      const headers: Record<string, string | string[]> = {};
+      webResponse.headers.forEach((value, key) => {
+        if (key.toLowerCase() !== "set-cookie") headers[key] = value;
+      });
+      const setCookies = (webResponse.headers as any).getSetCookie?.() ?? [];
+      if (setCookies.length > 0) headers["set-cookie"] = setCookies;
+
+      if (typeof res.setHeader === "function") {
+        res.statusCode = webResponse.status;
+        for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
+      } else if (typeof res.writeHead === "function") {
+        res.writeHead(webResponse.status, headers);
+      }
+
+      if (webResponse.body && typeof res.write === "function") {
+        Readable.fromWeb(webResponse.body as any).pipe(res);
+      } else {
+        res.end();
+      }
     } catch (error) {
       console.error("Node adapter error:", error);
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -122,9 +140,11 @@ export function toExpress(
       // Convert the Web Response to Express response
       res.status(webResponse.status);
       webResponse.headers.forEach((value, key) => {
-        res.setHeader(key, value);
+        if (key.toLowerCase() !== "set-cookie") res.setHeader(key, value);
       });
-      res.send(await webResponse.text());
+      const setCookies = (webResponse.headers as any).getSetCookie?.() ?? [];
+      if (setCookies.length > 0) res.setHeader("Set-Cookie", setCookies);
+      res.send(Buffer.from(await webResponse.arrayBuffer()));
     } catch (error) {
       console.error("Express adapter error:", error);
       res.status(500).json({ error: "Internal Server Error" });

@@ -2,7 +2,7 @@
 import { describe, test, expect, beforeEach, afterEach, jest, it, spyOn } from "bun:test";
 import { prince, guard } from "../src/prince";
 import { jwt, signJWT, rateLimit, validate, cors, logger, auth, apiKey, compress, session, csrf, secureHeaders, timeout, requestId, ipRestriction, serveStatic, trimTrailingSlash, every, some, except, etag, limit } from "../src/middleware";
-import { cache, email, upload, sse, stream } from "../src/helpers";
+import { cache, email, upload, sse, stream, sanitize } from "../src/helpers";
 import { openapi, cron } from "../src/scheduler";
 import { db } from "../src/db";
 import { Html, Head, Body, H1, P, render, Div } from '../src/jsx';
@@ -315,7 +315,7 @@ describe("Middleware - Rate Limit", () => {
   });
 
   test("Rate limit respects different IPs", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(rateLimit(2, 60));
     app.get("/api", () => ({ ok: true }));
 
@@ -1491,7 +1491,7 @@ describe("Cookies", () => {
 
 describe("IP Detection", () => {
   test("Detects IP from x-forwarded-for header", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1505,7 +1505,7 @@ describe("IP Detection", () => {
   });
 
   test("Detects first IP from multiple x-forwarded-for IPs", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1519,7 +1519,7 @@ describe("IP Detection", () => {
   });
 
   test("Detects IP from x-real-ip header", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1533,7 +1533,7 @@ describe("IP Detection", () => {
   });
 
   test("x-forwarded-for takes precedence over x-real-ip", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1550,7 +1550,7 @@ describe("IP Detection", () => {
   });
 
   test("Detects IP from cf-connecting-ip (Cloudflare)", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1564,7 +1564,7 @@ describe("IP Detection", () => {
   });
 
   test("Detects IP from x-client-ip header", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1578,7 +1578,7 @@ describe("IP Detection", () => {
   });
 
   test("Defaults to 127.0.0.1 when no IP headers present", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(new Request("http://localhost/ip"));
@@ -1588,7 +1588,7 @@ describe("IP Detection", () => {
   });
 
   test("IP is available on all request methods", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.post("/ip", (req) => ({ ip: req.ip }));
     app.put("/ip", (req) => ({ ip: req.ip }));
     app.delete("/ip", (req) => ({ ip: req.ip }));
@@ -1622,7 +1622,7 @@ describe("IP Detection", () => {
   });
 
   test("IP header detection order respected", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     // When multiple headers present, highest priority wins
@@ -1643,7 +1643,7 @@ describe("IP Detection", () => {
   });
 
   test("IP with whitespace is trimmed", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.get("/ip", (req) => ({ ip: req.ip }));
 
     const res = await app.fetch(
@@ -1657,7 +1657,7 @@ describe("IP Detection", () => {
   });
 
   test("IP persists through middleware and handlers", async () => {
-    const app = prince();
+    const app = prince(false, true);
     let capturedIp: string | undefined;
 
     app.use((req, next) => {
@@ -3899,7 +3899,7 @@ describe("Middleware - Request ID", () => {
 
 describe("Middleware - IP Restriction", () => {
   test("ipRestriction() allowList blocks IPs not in list", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(ipRestriction({ allowList: ["192.168.1.1"] }));
     app.get("/", () => ({ ok: true }));
 
@@ -3910,7 +3910,7 @@ describe("Middleware - IP Restriction", () => {
   });
 
   test("ipRestriction() allowList passes allowed IPs", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(ipRestriction({ allowList: ["192.168.1.1"] }));
     app.get("/", () => ({ ok: true }));
 
@@ -3921,7 +3921,7 @@ describe("Middleware - IP Restriction", () => {
   });
 
   test("ipRestriction() denyList blocks denied IPs", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(ipRestriction({ denyList: ["10.0.0.1"] }));
     app.get("/", () => ({ ok: true }));
 
@@ -3932,7 +3932,7 @@ describe("Middleware - IP Restriction", () => {
   });
 
   test("ipRestriction() denyList passes non-denied IPs", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(ipRestriction({ denyList: ["10.0.0.1"] }));
     app.get("/", () => ({ ok: true }));
 
@@ -3943,7 +3943,7 @@ describe("Middleware - IP Restriction", () => {
   });
 
   test("ipRestriction() 403 response has JSON body", async () => {
-    const app = prince();
+    const app = prince(false, true);
     app.use(ipRestriction({ denyList: ["1.2.3.4"] }));
     app.get("/", () => ({ ok: true }));
 
@@ -4505,12 +4505,12 @@ describe("Regression - CSRF double-submit flow", () => {
 
 describe("Regression - JSX object children are not dropped", () => {
   test("Div renders a raw object child as JSON instead of dropping it", () => {
-    const html = Div(null, { name: "Alice" }, P("hi"));
+    const html = String(Div(null, { name: "Alice" }, P("hi")));
     expect(html).toBe(`<div>{"name":"Alice"}<p>hi</p></div>`);
   });
 
   test("H1 renders an object as props when passed as single arg", () => {
-    const html = H1({ count: 2 });
+    const html = String(H1({ count: 2 }));
     expect(html).toBe(`<h1 count="2"></h1>`);
   });
 });
@@ -4849,5 +4849,418 @@ describe("Regression - multiple Set-Cookie headers", () => {
     expect(setCookies.length).toBe(2);
     expect(setCookies[0]).toContain("a=1");
     expect(setCookies[1]).toContain("b=2");
+  });
+});
+
+describe("Regression - core router and request fixes", () => {
+  test("middleware that returns next() runs the handler exactly once", async () => {
+    let calls = 0;
+    const app = prince();
+    app.use(async (_req, next) => next());
+    app.get("/once", () => {
+      calls++;
+      return { calls };
+    });
+
+    const res = await app.fetch(new Request("http://localhost/once"));
+    expect(res.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  test("params are cloned so handlers cannot corrupt the route cache", async () => {
+    const app = prince();
+    app.get("/items/:id", (req) => {
+      const seen = req.params!.id;
+      req.params!.id = "mutated";
+      return { seen };
+    });
+
+    const first = await (await app.fetch(new Request("http://localhost/items/1"))).json();
+    const second = await (await app.fetch(new Request("http://localhost/items/2"))).json();
+    expect(first.seen).toBe("1");
+    expect(second.seen).toBe("2");
+  });
+
+  test("a static sibling does not shadow a param route for another method", async () => {
+    const app = prince();
+    app.get("/users/new", () => ({ page: "new" }));
+    app.post("/users/:id", (req) => ({ created: req.params!.id }));
+
+    const created = await app.fetch(new Request("http://localhost/users/123", { method: "POST" }));
+    expect(created.status).toBe(200);
+    expect(await created.json()).toEqual({ created: "123" });
+
+    const wrong = await app.fetch(new Request("http://localhost/users/new", { method: "POST" }));
+    expect(wrong.status).toBe(405);
+    expect(wrong.headers.get("allow")).toContain("HEAD");
+  });
+
+  test("CORS middleware still runs on OPTIONS/405 responses", async () => {
+    const app = prince();
+    app.use(cors());
+    app.get("/api", () => ({ ok: true }));
+
+    const res = await app.fetch(new Request("http://localhost/api", { method: "OPTIONS" }));
+    expect(res.status).not.toBe(405);
+    expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
+  });
+
+  test("falsy JSON bodies are parsed, not dropped", async () => {
+    const app = prince();
+    app.post("/body", (req) => ({ value: req.parsedBody }));
+
+    for (const value of [false, 0, "", null]) {
+      const res = await app.fetch(new Request("http://localhost/body", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(value),
+      }));
+      expect(await res.json()).toEqual({ value });
+    }
+  });
+
+  test("invalid JSON returns 400 instead of 200", async () => {
+    const app = prince();
+    app.post("/body", (req) => ({ value: req.parsedBody }));
+
+    const res = await app.fetch(new Request("http://localhost/body", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{broken",
+    }));
+    expect(res.status).toBe(400);
+  });
+
+  test("path params are URI-decoded and HEAD reuses the GET handler", async () => {
+    const app = prince();
+    app.get("/files/:name", (req) => ({ name: req.params!.name, big: "x".repeat(50) }));
+
+    const decoded = await app.fetch(new Request("http://localhost/files/a%20b"));
+    expect(await decoded.json()).toEqual({ name: "a b", big: "x".repeat(50) });
+
+    const head = await app.fetch(new Request("http://localhost/files/a%20b", { method: "HEAD" }));
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+  });
+
+  test("404 middleware sees query, cookies, and ip", async () => {
+    const app = prince(false, true);
+    let seen: any;
+    app.use(async (req, next) => {
+      seen = { q: req.query.get("x"), c: req.cookies.sid, ip: req.ip };
+      return next();
+    });
+
+    const res = await app.fetch(new Request("http://localhost/missing?x=1", {
+      headers: { cookie: "sid=abc", "x-forwarded-for": "9.9.9.9" },
+    }));
+    expect(res.status).toBe(404);
+    expect(seen).toEqual({ q: "1", c: "abc", ip: "9.9.9.9" });
+  });
+
+  test("trustProxy=false ignores spoofed forwarding headers", async () => {
+    const app = prince(false, false);
+    app.get("/ip", (req) => ({ ip: req.ip }));
+
+    const res = await app.fetch(new Request("http://localhost/ip", {
+      headers: { "x-forwarded-for": "9.9.9.9" },
+    }));
+    expect(await res.json()).toEqual({ ip: "127.0.0.1" });
+  });
+});
+
+describe("Regression - helper and middleware fixes", () => {
+  test("etag 304 keeps the original response headers", async () => {
+    const app = prince();
+    app.use(cors());
+    app.use(etag());
+    app.get("/etag", () => ({ ok: true }));
+
+    const first = await app.fetch(new Request("http://localhost/etag"));
+    const tag = first.headers.get("etag")!;
+    const notModified = await app.fetch(new Request("http://localhost/etag", {
+      headers: { "if-none-match": tag },
+    }));
+
+    expect(notModified.status).toBe(304);
+    expect(notModified.headers.get("access-control-allow-origin")).toBeTruthy();
+  });
+
+  test("cache() hands out a readable Response on every hit", async () => {
+    let calls = 0;
+    const cached = cache(60);
+    const app = prince();
+    app.get("/cached", cached(() => {
+      calls++;
+      return new Response("hello");
+    }));
+
+    const a = await (await app.fetch(new Request("http://localhost/cached"))).text();
+    const b = await (await app.fetch(new Request("http://localhost/cached"))).text();
+    expect(a).toBe("hello");
+    expect(b).toBe("hello");
+    expect(calls).toBe(1);
+  });
+
+  test("cookies support maxAge: 0", async () => {
+    const app = prince();
+    app.get("/cookie", () => app.response().cookie("a", "b", { maxAge: 0 }).json({ ok: true }));
+
+    const res = await app.fetch(new Request("http://localhost/cookie"));
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
+  });
+
+  test("sanitize('html') throws instead of returning unsafe input", () => {
+    expect(() => sanitize("<script>alert(1)</script>", "html")).toThrow();
+  });
+
+  test("validate() still accepts a valid falsy body", async () => {
+    const app = prince();
+    app.post("/v", validate(z.object({ ok: z.boolean() })), (req) => ({ value: req.parsedBody }));
+
+    const res = await app.fetch(new Request("http://localhost/v", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"ok":false}',
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ value: { ok: false } });
+  });
+});
+
+describe("Regression - security hardening", () => {
+  test("trustProxy defaults to false", async () => {
+    const app = prince();
+    app.get("/ip", (req) => ({ ip: req.ip }));
+
+    const res = await app.fetch(new Request("http://localhost/ip", {
+      headers: { "x-forwarded-for": "9.9.9.9" },
+    }));
+    expect(await res.json()).toEqual({ ip: "127.0.0.1" });
+  });
+
+  test("oversized bodies are rejected with 413 before parsing", async () => {
+    const app = prince(false, false, 10);
+    app.post("/body", (req) => ({ value: req.parsedBody }));
+
+    const res = await app.fetch(new Request("http://localhost/body", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"value":"this is too long"}',
+    }));
+    expect(res.status).toBe(413);
+  });
+
+  test("encoded slashes cannot masquerade as extra path segments", async () => {
+    const app = prince();
+    app.get("/files/:name", (req) => ({ name: req.params!.name }));
+
+    const res = await app.fetch(new Request("http://localhost/files/a%2Fb"));
+    expect(res.status).toBe(404);
+  });
+
+  test("jwt() rejects a present invalid token but allows anonymous requests", async () => {
+    const secret = new TextEncoder().encode("secret");
+    const app = prince();
+    app.use(jwt(secret));
+    app.get("/maybe", () => ({ ok: true }));
+
+    const invalid = await app.fetch(new Request("http://localhost/maybe", {
+      headers: { Authorization: "Bearer not-a-token" },
+    }));
+    expect(invalid.status).toBe(401);
+
+    const anonymous = await app.fetch(new Request("http://localhost/maybe"));
+    expect(anonymous.status).toBe(200);
+  });
+
+  test("JSX escapes text children but still composes components", () => {
+    const html = String(Div(P("safe"), "<script>alert(1)</script>"));
+    expect(html).toContain("<p>safe</p>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+  });
+
+  test("cache() bypasses non-GET and authenticated requests", async () => {
+    const app = prince();
+    let calls = 0;
+    const cached = cache(60);
+    app.get("/c", cached(() => { calls++; return { calls }; }));
+    app.post("/c", cached(() => { calls++; return { calls }; }));
+
+    await app.fetch(new Request("http://localhost/c", { method: "POST" }));
+    await app.fetch(new Request("http://localhost/c", { method: "POST" }));
+    expect(calls).toBe(2);
+
+    await app.fetch(new Request("http://localhost/c", { headers: { cookie: "sid=1" } }));
+    await app.fetch(new Request("http://localhost/c", { headers: { cookie: "sid=1" } }));
+    expect(calls).toBe(4);
+  });
+
+  test("serveStatic() supports ranges and conditional GETs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "prince-static-range-"));
+    await writeFile(join(dir, "hello.txt"), "hello static");
+
+    const app = prince();
+    app.use(serveStatic(dir));
+
+    const partial = await app.fetch(new Request("http://localhost/hello.txt", {
+      headers: { range: "bytes=0-4" },
+    }));
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe("bytes 0-4/12");
+    expect(await partial.text()).toBe("hello");
+
+    const full = await app.fetch(new Request("http://localhost/hello.txt"));
+    const etag = full.headers.get("etag")!;
+    const notModified = await app.fetch(new Request("http://localhost/hello.txt", {
+      headers: { "if-none-match": etag },
+    }));
+    expect(notModified.status).toBe(304);
+
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("client keeps a base path prefix when joining routes", async () => {
+    const app = prince();
+    app.get("/api/users/:id", (req) => ({ id: req.params!.id }));
+
+    const server = Bun.serve({ port: 0, fetch: app.fetch.bind(app) });
+    const base = `http://localhost:${server.port}/api`;
+
+    type Contract = {
+      "GET /users/:id": { params: { id: string }; response: { id: string } };
+    };
+    const client = createClient<Contract>(base);
+    const data = await client.get("/users/:id", { params: { id: "7" } });
+    expect(data.id).toBe("7");
+
+    server.stop();
+  });
+});
+
+describe("Regression - medium hardening", () => {
+  test("HEAD 404/405 responses have no body", async () => {
+    const app = prince();
+    app.post("/only-post", () => ({ ok: true }));
+
+    const missing = await app.fetch(new Request("http://localhost/nope", { method: "HEAD" }));
+    expect(missing.status).toBe(404);
+    expect(await missing.text()).toBe("");
+
+    const wrongMethod = await app.fetch(new Request("http://localhost/only-post", { method: "HEAD" }));
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get("allow")).toContain("POST");
+    expect(await wrongMethod.text()).toBe("");
+  });
+
+  test("DELETE bodies are parsed and validated", async () => {
+    const app = prince();
+    app.delete("/raw", (req) => ({ body: req.parsedBody }));
+    app.delete("/validated", validate(z.object({ id: z.string() })), (req) => ({ body: req.parsedBody }));
+
+    const raw = await app.fetch(new Request("http://localhost/raw", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: '{"id":"1"}',
+    }));
+    expect(await raw.json()).toEqual({ body: { id: "1" } });
+
+    const validated = await app.fetch(new Request("http://localhost/validated", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: '{"id":"2"}',
+    }));
+    expect(validated.status).toBe(200);
+    expect(await validated.json()).toEqual({ body: { id: "2" } });
+
+    const invalid = await app.fetch(new Request("http://localhost/validated", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: '{"id":123}',
+    }));
+    expect(invalid.status).toBe(400);
+  });
+
+  test("catch-all ** exposes the remaining path as params['*']", async () => {
+    const app = prince();
+    app.get("/files/**", (req) => ({ tail: req.params?.["*"] }));
+
+    const res = await app.fetch(new Request("http://localhost/files/css/main.css"));
+    expect(await res.json()).toEqual({ tail: "css/main.css" });
+  });
+
+  test("adding a route invalidates cached 404s", async () => {
+    const app = prince();
+    const first = await app.fetch(new Request("http://localhost/later"));
+    expect(first.status).toBe(404);
+
+    app.get("/later", () => ({ ok: true }));
+    const second = await app.fetch(new Request("http://localhost/later"));
+    expect(second.status).toBe(200);
+  });
+
+  test("rateLimit() is a true sliding window", async () => {
+    const app = prince();
+    app.use(rateLimit(1, 60));
+    app.get("/api", () => ({ ok: true }));
+
+    expect((await app.fetch(new Request("http://localhost/api"))).status).toBe(200);
+
+    const blocked = await app.fetch(new Request("http://localhost/api"));
+    expect(blocked.status).toBe(429);
+    const retryAfter = Number(blocked.headers.get("retry-after"));
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+  });
+
+  test("timeout() aborts req.signal for slow work", async () => {
+    const app = prince();
+    app.use(timeout(20));
+    let sawAbort = false;
+    app.get("/slow", async (req) => {
+      await new Promise((r) => setTimeout(r, 60));
+      sawAbort = req.signal.aborted;
+      return { ok: true };
+    });
+
+    const res = await app.fetch(new Request("http://localhost/slow"));
+    expect(res.status).toBe(408);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sawAbort).toBe(true);
+  });
+
+  test("sse() sends a retry hint and heartbeat comments", async () => {
+    const app = prince();
+    app.get("/events", sse({ heartbeat: 5, retry: 0 }), () => new Response(null));
+
+    const res = await app.fetch(new Request("http://localhost/events"));
+    expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+    expect(res.headers.get("X-Accel-Buffering")).toBe("no");
+
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    const text = new TextDecoder().decode(first.value);
+    expect(text).toContain(": ping");
+    await reader.cancel();
+  });
+
+  test("sse() runs the downstream handler and can close early", async () => {
+    const app = prince();
+    let ran = false;
+    app.get("/events", sse({ heartbeat: 0, retry: 0 }), (req) => {
+      ran = true;
+      req.sseSend("hello");
+      req.sseSend({ tick: 1 }, "custom", "7");
+      req.sseClose();
+    });
+
+    const res = await app.fetch(new Request("http://localhost/events"));
+    const body = await res.text();
+    expect(ran).toBe(true);
+    expect(body).toContain("data: hello\n\n");
+    expect(body).toContain("event: custom\n");
+    expect(body).toContain("id: 7\n");
+    expect(body).toContain('data: {"tick":1}\n\n');
   });
 });

@@ -21,21 +21,36 @@ export const db = {
     }
     const db = new Database(path);
     if (init) db.run(init);
+
+    // Reuse prepared statements instead of re-parsing the same SQL each call.
+    const statements = new Map<string, any>();
+    const getStatement = (sql: string) => {
+      let stmt = statements.get(sql);
+      if (!stmt) {
+        stmt = db.prepare(sql);
+        if (statements.size >= 100) {
+          const oldest = statements.keys().next().value;
+          if (oldest !== undefined) statements.delete(oldest);
+        }
+        statements.set(sql, stmt);
+      }
+      return stmt;
+    };
     
     return {
       // 🔒 FIXED: Ensure parameters are properly used
       query: (sql: string, params?: any[]) => {
-        const stmt = db.prepare(sql);
+        const stmt = getStatement(sql);
         return params ? stmt.all(...(Array.isArray(params[0]) ? params[0] : params)) : stmt.all();
       },
       
       get: (sql: string, params?: any[]) => {
-        const stmt = db.prepare(sql);
+        const stmt = getStatement(sql);
         return params ? stmt.get(...(Array.isArray(params[0]) ? params[0] : params)) : stmt.get();
       },
       
       run: (sql: string, params?: any[]) => {
-        const stmt = db.prepare(sql);
+        const stmt = getStatement(sql);
         return params ? stmt.run(...(Array.isArray(params[0]) ? params[0] : params)) : stmt.run();
       },
       
@@ -47,7 +62,10 @@ export const db = {
         return db.transaction(fn)();
       },
       
-      close: () => db.close()
+      close: () => {
+        statements.clear();
+        db.close();
+      }
     };
   }
 };

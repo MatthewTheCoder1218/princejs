@@ -87,13 +87,16 @@ function buildPath(pattern: string, params?: Record<string, string>): string {
   for (const [k, v] of Object.entries(params)) {
     // Only replace `:param` when it's a full path segment placeholder (followed
     // by "/", "?", "#", or end) — so `:id` never corrupts a literal `:id2`.
-    out = out.replace(new RegExp(`:${escapeRegExp(k)}(?=[/?#]|$)`), encodeURIComponent(v));
+    out = out.replace(new RegExp(`:${escapeRegExp(k)}(?=[/?#]|$)`, "g"), encodeURIComponent(v));
   }
   return out;
 }
 
 function buildUrl(base: string, path: string, query?: Record<string, string>): string {
-  const url = new URL(path, base);
+  // Join manually so a base path prefix (e.g. https://x/api + /users) is kept;
+  // `new URL(path, base)` would drop "/api".
+  const root = base.replace(/\/$/, "");
+  const url = new URL(root + (path.startsWith("/") ? path : `/${path}`));
   if (query) {
     for (const [k, v] of Object.entries(query)) {
       url.searchParams.set(k, v);
@@ -114,7 +117,15 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     const text = await res.text();
     throw new Error(`API error ${res.status}: ${text}`);
   }
-  return res.json() as Promise<T>;
+  // 204/205 and empty bodies have nothing to parse.
+  if (res.status === 204 || res.status === 205) return undefined as T;
+  const text = await res.text();
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return text as unknown as T;
+  }
 }
 
 // --- Client implementation ---

@@ -63,9 +63,30 @@ export interface H6Props extends HeadingProps {}
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 
+// Marks markup produced by this module as trusted, so user-provided text can be
+// escaped while components can still compose without double-escaping.
+export class SafeHtml {
+  constructor(readonly value: string) {}
+  toString() { return this.value; }
+}
+
+export const raw = (html: string) => new SafeHtml(String(html));
+
+const ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#x27;',
+};
+
+const escapeHtml = (value: string): string =>
+  value.replace(/[&<>"']/g, (char) => ESCAPES[char] ?? char);
+
 const isPlainObject = (obj: any): boolean =>
   obj !== null && typeof obj === 'object' && !Array.isArray(obj)
-  && !(obj instanceof Date) && !(obj instanceof RegExp) && typeof obj !== 'string';
+  && !(obj instanceof Date) && !(obj instanceof RegExp) && !(obj instanceof SafeHtml)
+  && typeof obj !== 'string';
 
 function normalizeArgs(args: any[]): { props: Record<string, any>; children: any[] } {
   if (args.length === 0) return { props: {}, children: [] };
@@ -114,7 +135,7 @@ function buildAttrs(props: Record<string, any>): string {
     .map(([key, value]) => {
       const attr = ATTR_MAP[key] ?? key;
       if (value === true) return BOOLEAN_ATTRS.has(attr) ? ` ${attr}` : ` ${attr}="${attr}"`;
-      if (typeof value === 'string') return ` ${attr}="${value.replace(/"/g, '&quot;')}"`;
+      if (typeof value === 'string') return ` ${attr}="${escapeHtml(value)}"`;
       if (typeof value === 'number') return ` ${attr}="${value}"`;
       return '';
     })
@@ -123,12 +144,41 @@ function buildAttrs(props: Record<string, any>): string {
 }
 
 const renderChildren = (children: any): string => {
-  if (!children) return '';
+  if (children === null || children === undefined || children === false) return '';
   if (Array.isArray(children)) return children.map(renderChildren).join('');
+  if (children instanceof SafeHtml) return children.value;
   if (typeof children === 'function') {
     const out = (children as () => any)();
     if (out == null) return '';
-    return typeof out === 'string' ? out : JSON.stringify(out);
+    if (out instanceof SafeHtml) return out.value;
+    if (typeof out === 'string') return escapeHtml(out);
+    return renderChildren(out);
+  }
+  if (typeof children === 'object') {
+    // Data objects render as text; strip tag delimiters just in case.
+    return JSON.stringify(children).replace(/[<>]/g, (c) => (c === '<' ? '\\u003c' : '\\u003e'));
+  }
+  return escapeHtml(String(children));
+};
+
+// Build a trusted element string from helper arguments.
+const element = (tag: string, args: any[], mode: "normal" | "raw" | "none" = "normal") => {
+  const { props, children } = normalizeArgs(args);
+  const attrs = buildAttrs(props);
+  if (mode === "none") return new SafeHtml(`<${tag}${attrs}>`);
+  const content = mode === "raw" ? renderRawChildren(children) : renderChildren(children);
+  return new SafeHtml(`<${tag}${attrs}>${content}</${tag}>`);
+};
+
+// Raw render for <script>/<style> bodies where escaping would break the code.
+const renderRawChildren = (children: any): string => {
+  if (children === null || children === undefined || children === false) return '';
+  if (Array.isArray(children)) return children.map(renderRawChildren).join('');
+  if (children instanceof SafeHtml) return children.value;
+  if (typeof children === 'function') {
+    const out = (children as () => any)();
+    if (out == null) return '';
+    return out instanceof SafeHtml ? out.value : String(out);
   }
   if (typeof children === 'object') return JSON.stringify(children);
   return String(children);
@@ -144,7 +194,9 @@ export const jsx = (tag: string | Function, props: Record<string, any>, ...child
   const { children: propChildren, ...rest } = props || {};
   const allChildren = [...(propChildren !== undefined ? (Array.isArray(propChildren) ? propChildren : [propChildren]) : []), ...children];
   const attrs = buildAttrs(rest);
-  const content = allChildren.flat().filter(Boolean).map((c) => typeof c === 'string' ? c : JSON.stringify(c)).join('');
+  const content = tag === 'script' || tag === 'style'
+    ? renderRawChildren(allChildren)
+    : renderChildren(allChildren);
 
   if (VOID_ELEMENTS.has(tag)) {
     return content ? `<${tag}${attrs}>${content}` : `<${tag}${attrs}>`;
@@ -161,188 +213,52 @@ export const Fragment = (props: { children?: any }) => props.children;
 // Each works both as JSX: <Html>...</Html>
 // And as direct calls: Html(child1, child2)
 
-export const Html = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  const attrs = buildAttrs(props);
-  return `<html${attrs}>${renderChildren(children)}</html>`;
-};
-
-export const Head = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  const attrs = buildAttrs(props);
-  return `<head${attrs}>${renderChildren(children)}</head>`;
-};
-
-export const Body = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  const attrs = buildAttrs(props);
-  return `<body${attrs}>${renderChildren(children)}</body>`;
-};
-
-export const Title = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<title>${renderChildren(children)}</title>`;
-};
-
-export const Meta = (...args: any[]) => {
-  const { props } = normalizeArgs(args);
-  return `<meta${buildAttrs(props)}>`;
-};
-
-export const Link = (...args: any[]) => {
-  const { props } = normalizeArgs(args);
-  return `<link${buildAttrs(props)}>`;
-};
-
-export const Style = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<style${buildAttrs(props)}>${renderChildren(children)}</style>`;
-};
+export const Html = (...args: any[]) => element("html", args);
+export const Head = (...args: any[]) => element("head", args);
+export const Body = (...args: any[]) => element("body", args);
+export const Title = (...args: any[]) => element("title", args);
+export const Meta = (...args: any[]) => element("meta", args, "none");
+export const Link = (...args: any[]) => element("link", args, "none");
+export const Style = (...args: any[]) => element("style", args, "raw");
 
 export const Script = (...args: any[]) => {
   const { props, children } = normalizeArgs(args);
-  const attrs = buildAttrs(props);
-  if (!children && props.src) return `<script${attrs}></script>`;
-  return `<script${attrs}>${renderChildren(children)}</script>`;
+  if (children.length === 0 && props.src) {
+    return new SafeHtml(`<script${buildAttrs(props)}></script>`);
+  }
+  return element("script", args, "raw");
 };
 
-export const Div = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<div${buildAttrs(props)}>${renderChildren(children)}</div>`;
-};
+export const Div = (...args: any[]) => element("div", args);
+export const Span = (...args: any[]) => element("span", args);
+export const P = (...args: any[]) => element("p", args);
+export const A = (...args: any[]) => element("a", args);
+export const Img = (...args: any[]) => element("img", args, "none");
+export const H1 = (...args: any[]) => element("h1", args);
+export const H2 = (...args: any[]) => element("h2", args);
+export const H3 = (...args: any[]) => element("h3", args);
+export const H4 = (...args: any[]) => element("h4", args);
+export const H5 = (...args: any[]) => element("h5", args);
+export const H6 = (...args: any[]) => element("h6", args);
 
-export const Span = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<span${buildAttrs(props)}>${renderChildren(children)}</span>`;
-};
-
-export const P = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<p${buildAttrs(props)}>${renderChildren(children)}</p>`;
-};
-
-export const A = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<a${buildAttrs(props)}>${renderChildren(children)}</a>`;
-};
-
-export const Img = (...args: any[]) => {
-  const { props } = normalizeArgs(args);
-  return `<img${buildAttrs(props)}>`;
-};
-
-export const H1 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h1${buildAttrs(props)}>${renderChildren(children)}</h1>`;
-};
-
-export const H2 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h2${buildAttrs(props)}>${renderChildren(children)}</h2>`;
-};
-
-export const H3 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h3${buildAttrs(props)}>${renderChildren(children)}</h3>`;
-};
-
-export const H4 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h4${buildAttrs(props)}>${renderChildren(children)}</h4>`;
-};
-
-export const H5 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h5${buildAttrs(props)}>${renderChildren(children)}</h5>`;
-};
-
-export const H6 = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<h6${buildAttrs(props)}>${renderChildren(children)}</h6>`;
-};
-
-export const Form = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<form${buildAttrs(props)}>${renderChildren(children)}</form>`;
-};
-
-export const Input = (...args: any[]) => {
-  const { props } = normalizeArgs(args);
-  return `<input${buildAttrs(props)}>`;
-};
-
-export const Button = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<button${buildAttrs(props)}>${renderChildren(children)}</button>`;
-};
-
-export const Textarea = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<textarea${buildAttrs(props)}>${renderChildren(children)}</textarea>`;
-};
-
-export const Select = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<select${buildAttrs(props)}>${renderChildren(children)}</select>`;
-};
-
-export const Option = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<option${buildAttrs(props)}>${renderChildren(children)}</option>`;
-};
-
-export const Nav = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<nav${buildAttrs(props)}>${renderChildren(children)}</nav>`;
-};
-
-export const Header = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<header${buildAttrs(props)}>${renderChildren(children)}</header>`;
-};
-
-export const Footer = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<footer${buildAttrs(props)}>${renderChildren(children)}</footer>`;
-};
-
-export const Main = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<main${buildAttrs(props)}>${renderChildren(children)}</main>`;
-};
-
-export const Section = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<section${buildAttrs(props)}>${renderChildren(children)}</section>`;
-};
-
-export const Article = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<article${buildAttrs(props)}>${renderChildren(children)}</article>`;
-};
-
-export const Aside = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<aside${buildAttrs(props)}>${renderChildren(children)}</aside>`;
-};
-
-export const Ul = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<ul${buildAttrs(props)}>${renderChildren(children)}</ul>`;
-};
-
-export const Ol = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<ol${buildAttrs(props)}>${renderChildren(children)}</ol>`;
-};
-
-export const Li = (...args: any[]) => {
-  const { props, children } = normalizeArgs(args);
-  return `<li${buildAttrs(props)}>${renderChildren(children)}</li>`;
-};
-
-export const Br = () => '<br>';
-export const Hr = () => '<hr>';
+export const Form = (...args: any[]) => element("form", args);
+export const Input = (...args: any[]) => element("input", args, "none");
+export const Button = (...args: any[]) => element("button", args);
+export const Textarea = (...args: any[]) => element("textarea", args);
+export const Select = (...args: any[]) => element("select", args);
+export const Option = (...args: any[]) => element("option", args);
+export const Nav = (...args: any[]) => element("nav", args);
+export const Header = (...args: any[]) => element("header", args);
+export const Footer = (...args: any[]) => element("footer", args);
+export const Main = (...args: any[]) => element("main", args);
+export const Section = (...args: any[]) => element("section", args);
+export const Article = (...args: any[]) => element("article", args);
+export const Aside = (...args: any[]) => element("aside", args);
+export const Ul = (...args: any[]) => element("ul", args);
+export const Ol = (...args: any[]) => element("ol", args);
+export const Li = (...args: any[]) => element("li", args);
+export const Br = () => new SafeHtml('<br>');
+export const Hr = () => new SafeHtml('<hr>');
 
 // ── Render Helpers ───────────────────────────────────────────────────────────
 

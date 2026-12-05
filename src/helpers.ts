@@ -2,6 +2,28 @@
 import type { PrinceRequest } from "./prince";
 
 // === CACHE ===
+type CachedResponse = {
+  __cached: true;
+  status: number;
+  statusText: string;
+  headers: [string, string][];
+  body: ArrayBuffer;
+};
+
+const isCachedResponse = (value: any): value is CachedResponse =>
+  value?.__cached === true;
+
+const reviveCached = (stored: any) => {
+  if (!isCachedResponse(stored)) return stored;
+  const headers = new Headers();
+  for (const [key, value] of stored.headers) headers.append(key, value);
+  return new Response(stored.body.slice(0), {
+    status: stored.status,
+    statusText: stored.statusText,
+    headers,
+  });
+};
+
 export const cache = (ttl: number, options?: { maxEntries?: number; key?: (req: PrinceRequest) => string }) => {
   const store = new Map<string, { data: any; exp: number }>();
   const maxEntries = options?.maxEntries ?? 1000;
@@ -22,16 +44,50 @@ export const cache = (ttl: number, options?: { maxEntries?: number; key?: (req: 
   };
 
   return (handler: any) => async (req: PrinceRequest) => {
+    // Caching non-idempotent methods is almost always a bug.
+    if (req.method !== "GET" && req.method !== "HEAD") return handler(req);
+
+    // Never share authenticated/personalized responses between users unless
+    // the caller supplied a custom key that accounts for identity.
+    if (!options?.key && (req.headers.get("authorization") || req.headers.get("cookie"))) {
+      return handler(req);
+    }
+
     const key = keyFn(req);
     const now = Date.now();
     const cached = store.get(key);
-    if (cached && cached.exp > now) return cached.data;
+    if (cached && cached.exp > now) return reviveCached(cached.data);
     if (cached) store.delete(key);
 
     const data = await handler(req);
-    if (store.size >= maxEntries) prune(now);
-    store.set(key, { data, exp: now + ttl * 1000 });
-    return data;
+
+    let storable: any = data;
+    let result: any = data;
+
+    if (data instanceof Response) {
+      const contentType = data.headers.get("content-type") || "";
+      const cacheControl = data.headers.get("cache-control") || "";
+      // Don't cache errors, event streams, or explicit no-store responses.
+      if (!data.ok || contentType.includes("text/event-stream") || cacheControl.includes("no-store")) {
+        return data;
+      }
+      // Store bytes+headers instead of a teed Response (no body buffering leak).
+      const body = await data.arrayBuffer();
+      const headers: [string, string][] = [];
+      data.headers.forEach((value, key) => headers.push([key, value]));
+      storable = {
+        __cached: true,
+        status: data.status,
+        statusText: data.statusText,
+        headers,
+        body,
+      } satisfies CachedResponse;
+      result = reviveCached(storable);
+    }
+
+    store.set(key, { data: storable, exp: now + ttl * 1000 });
+    if (store.size > maxEntries) prune(now);
+    return result;
   };
 };
 
@@ -78,6 +134,15 @@ export const upload = (options?: { maxSize?: number; allowedTypes?: string[]; fi
         return new Response(
           JSON.stringify({ error: 'Expected multipart/form-data' }),
           { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Reject obviously oversized uploads before buffering the whole form.
+      const declared = Number(req.headers.get('content-length') ?? '0');
+      if (Number.isFinite(declared) && declared > maxSize + 8192) {
+        return new Response(
+          JSON.stringify({ error: `File too large. Max size: ${maxSize / 1024 / 1024}MB` }),
+          { status: 413, headers: { 'Content-Type': 'application/json' } }
         );
       }
 
@@ -135,30 +200,116 @@ export const upload = (options?: { maxSize?: number; allowedTypes?: string[]; fi
 };
 
 // === SSE ===
-export const sse = () => {
-  return (req: PrinceRequest) => {
-    let controller: ReadableStreamDefaultController;
-    
+export const sse = (options?: { heartbeat?: number; retry?: number }) => {
+  const heartbeatMs = options?.heartbeat ?? 15_000;
+  const retryMs = options?.retry ?? 3_000;
+
+  return (
+    req: PrinceRequest,
+    next?: () => Promise<Response | undefined> | Response | undefined
+  ) => {
+    let controller: ReadableStreamDefaultController | undefined;
+    let closed = false;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let pendingError: any;
+    const queue: Uint8Array[] = [];
+    const enc = new TextEncoder();
+
+    const stopHeartbeat = () => {
+      if (heartbeat !== undefined) {
+        clearInterval(heartbeat);
+        heartbeat = undefined;
+      }
+    };
+
+    const enqueue = (bytes: Uint8Array) => {
+      if (closed) return;
+      if (!controller) {
+        queue.push(bytes);
+        return;
+      }
+      try {
+        controller.enqueue(bytes);
+      } catch {
+        closed = true;
+        stopHeartbeat();
+      }
+    };
+
+    const write = (message: string) => enqueue(enc.encode(message));
+
+    // Attach send function before calling next() so handlers can stream
+    // immediately; chunks are queued until ReadableStream.start() runs.
+    req.sseSend = (data: any, event?: string, id?: string) => {
+      let message = "";
+      if (event) message += `event: ${event}\n`;
+      if (id) message += `id: ${id}\n`;
+      message += `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
+      write(message);
+    };
+    // Let handlers stop the stream cleanly (e.g. on client unsubscribe).
+    req.sseClose = () => {
+      if (closed) return;
+      closed = true;
+      stopHeartbeat();
+      try { controller?.close(); } catch { /* already closed */ }
+    };
+
+    if (retryMs > 0) write(`retry: ${retryMs}\n\n`);
+
     const stream = new ReadableStream({
       start(c) {
         controller = c;
-        
-        // Attach send function to request
-        req.sseSend = (data: any, event?: string, id?: string) => {
-          let message = "";
-          if (event) message += `event: ${event}\n`;
-          if (id) message += `id: ${id}\n`;
-          message += `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
-          controller.enqueue(new TextEncoder().encode(message));
-        };
-      }
+        for (const chunk of queue) {
+          try { c.enqueue(chunk); } catch { closed = true; break; }
+        }
+        queue.length = 0;
+        if (closed) {
+          try { c.close(); } catch { /* already closed */ }
+          return;
+        }
+        if (pendingError !== undefined) {
+          try { c.error(pendingError); } catch { /* already closed */ }
+          return;
+        }
+
+        // Comment frames keep proxies from timing out an idle connection.
+        if (heartbeatMs > 0 && !closed) {
+          heartbeat = setInterval(() => {
+            if (closed) { stopHeartbeat(); return; }
+            write(": ping\n\n");
+          }, heartbeatMs);
+          (heartbeat as any).unref?.();
+        }
+      },
+      cancel() {
+        closed = true;
+        stopHeartbeat();
+      },
     });
-    
+
+    // Run downstream handlers/middleware so the documented
+    // `app.get("/events", sse(), handler)` pattern works. Their return value
+    // is intentionally ignored — SSE owns the response.
+    if (next) {
+      Promise.resolve()
+        .then(() => next())
+        .catch((err) => {
+          stopHeartbeat();
+          if (controller) {
+            try { controller.error(err); } catch { /* already closed */ }
+          } else {
+            pendingError = err;
+          }
+        });
+    }
+
     return new Response(stream, {
       headers: {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
-        "Connection": "keep-alive"
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no"
       }
     });
   };
@@ -206,7 +357,13 @@ export const stream = (
       req.streamClose = () => controller.close();
       req.streamError = (e: any) => controller.error(e);
 
-      const result = handler(req);
+      let result: any;
+      try {
+        result = handler(req);
+      } catch (e) {
+        try { controller.error(e); } catch { /* already closed */ }
+        return;
+      }
 
       if (result && typeof (result as any)[Symbol.asyncIterator] === "function") {
         (async () => {
@@ -242,7 +399,8 @@ export const stream = (
 // 🔒 NEW: Sanitize strings to prevent XSS attacks
 export const sanitize = (input: string, type: 'text' | 'html' | 'url' = 'text'): string => {
   if (type === 'text') {
-    return input.replace(/[<>\"']/g, (char) => ({
+    return input.replace(/[&<>\"']/g, (char) => ({
+      '&': '&amp;',
       '<': '&lt;',
       '>': '&gt;',
       '"': '&quot;',
@@ -260,7 +418,12 @@ export const sanitize = (input: string, type: 'text' | 'html' | 'url' = 'text'):
       throw new Error('Invalid URL');
     }
   }
-  
+
+  if (type === 'html') {
+    // Do not silently return unsanitized HTML — that's an XSS footgun.
+    throw new Error("sanitize('html') is not implemented; use a dedicated HTML sanitizer");
+  }
+
   return input;
 };
 

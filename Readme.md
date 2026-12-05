@@ -63,6 +63,24 @@ app.get("/users/:id", (req) => ({ id: req.params?.id }));
 app.listen(3000);
 ```
 
+**Configuration:** `prince(dev?, trustProxy?, maxBodySize?)`
+
+- `dev` — show error messages and stack traces in 500 responses (default `false`).
+- `trustProxy` — trust `X-Forwarded-For` / `X-Real-IP` / `CF-Connecting-IP` (default `false`). Enable only when running behind a proxy you control.
+- `maxBodySize` — hard cap for JSON/form bodies in bytes (default `10 * 1024 * 1024`). Applies to chunked bodies too.
+
+**Route patterns:** `:name` captures one segment, `*` matches one segment, and `**` matches the rest:
+
+```ts
+app.get("/users/:id", (req) => ({ id: req.params?.id }));
+app.get("/files/**", (req) => ({ path: req.params?.["*"] }));
+// GET /files/css/main.css → { path: "css/main.css" }
+```
+
+- `HEAD` is served automatically by `GET` routes (body stripped) — including `404`/`405` responses.
+- JSON/form bodies are parsed for `POST`, `PUT`, `PATCH`, and `DELETE`.
+- Encoded slashes (`%2F`) inside a `:param` are rejected as a miss so one segment can't impersonate several.
+
 ---
 
 ## 🧰 Features
@@ -264,12 +282,20 @@ app.get("/api/data", (req) => ({
 }));
 ```
 
-**Supported headers** (in priority order):
+By default, `req.ip` is the **socket address**. Forwarded headers are client-controlled, so they are ignored unless you explicitly trust a proxy you control:
+
+```ts
+const app = prince(false, true); // trustProxy = true
+```
+
+With `trustProxy` enabled, headers are checked in priority order:
 - `X-Forwarded-For` — load balancers, proxies (first IP in list)
 - `X-Real-IP` — Nginx, Apache reverse proxy
 - `CF-Connecting-IP` — Cloudflare
 - `X-Client-IP` — other proxy services
-- Fallback — `127.0.0.1`
+- Fallback — socket address (`127.0.0.1` when no socket info is available)
+
+> ⚠️ Only enable `trustProxy` when a proxy you control overwrites these headers. Leaving it off prevents attackers from spoofing `req.ip` to bypass IP allowlists and rate limits.
 
 ```ts
 // IP-based rate limiting
@@ -538,6 +564,29 @@ app.use(timeout(3000, "Slow!")); // custom message
 app.get("/heavy", timeout(10000), (req) => heavyOperation());
 ```
 
+When the deadline hits, `req.signal` is aborted and `req.abort()` is called. Work that accepts an `AbortSignal` stops instead of running after the client already got a 408:
+
+```ts
+app.get("/proxy", timeout(5000), async (req) => {
+  const upstream = await fetch("https://api.example.com/data", { signal: req.signal });
+  return upstream.json();
+});
+```
+
+---
+
+## 🚦 Rate Limiting
+
+Per-IP **sliding window** — unlike fixed windows, clients cannot burst `max` requests at the end of one window and `max` more at the start of the next:
+
+```ts
+import { rateLimit } from "princejs/middleware";
+
+app.use(rateLimit(100, 60)); // 100 requests per IP per 60 seconds
+// → 429 { "error": "Too many requests", "retryAfter": 12 }
+// → Retry-After: 12
+```
+
 ---
 
 ## 🏷️ Request ID
@@ -676,7 +725,7 @@ app.use(serveStatic("./public"));
 // → GET /api/users      falls through to your route handler
 ```
 
-Runs on Bun, Node, Deno and Cloudflare Workers, and is path-traversal safe — `../` can never escape the root directory.
+Streams from disk instead of buffering the whole file, and supports `HEAD`, byte ranges (`206` + `Content-Range`), `ETag`/`304`, `Last-Modified`, and correct `Content-Type` headers. Path-traversal safe: `../` cannot escape the root, and symlinks are resolved to prevent escaping it too.
 
 ---
 
@@ -702,19 +751,24 @@ app.get("/api/report", () => ({ report: "..." }));
 
 ## 📏 Request Body Limit
 
-Reject oversized payloads before they're processed. The check is **O(1)** — it reads the `Content-Length` header and never touches the body:
+Bodies are parsed **after** your middleware chain runs, giving you two enforcement layers:
+
+1. **`limit()`** — rejects using `Content-Length` before reading the body (**O(1)**). Runs first.
+2. **Core streaming cap** — stops chunked or lying requests while reading (default **10 MB**). Configure it with the third `prince()` argument.
 
 ```ts
 import { limit } from "princejs/middleware";
 
-app.use(limit(10_000));                // ≤ 10 kB
-app.post("/upload", limit(1_000_000), (req) => ...); // per-route limit
+const app = prince(false, false, 10 * 1024 * 1024); // dev, trustProxy, maxBodySize
+
+app.use(limit(10_000));                              // ≤ 10 kB
+app.post("/upload", limit(1_000_000), (req) => ...);  // per-route limit
 // → 413 { "error": "Payload Too Large" } when exceeded
 
-app.use(limit(10_000, "Way too big")); // custom message
+app.use(limit(10_000, "Way too big"));               // custom message
 ```
 
-> PrinceJS parses JSON/form bodies before the middleware chain runs, so `Content-Length` is the enforcement point. For chunked requests without a `Content-Length`, pair this with Bun's built-in `bodySizeLimit` in your server layer.
+> The core cap counts actual bytes as they arrive, so it also covers chunked requests without `Content-Length`. No extra Bun server option is required.
 
 ---
 
@@ -747,6 +801,35 @@ app.get("/events", stream(async function*(req) {
   }
 }, { contentType: "application/x-ndjson" }));
 ```
+
+---
+
+## 📡 Server-Sent Events (SSE)
+
+Push live updates over a long-lived HTTP connection. PrinceJS sends a `retry:` hint, periodic heartbeat comments to keep proxies alive, and lets the handler stream events:
+
+```ts
+import { sse } from "princejs/helpers";
+
+app.get("/events", sse(), (req) => {
+  req.sseSend({ hello: "world" });
+
+  const id = setInterval(() => {
+    req.sseSend({ time: Date.now() }, "tick", String(Date.now()));
+  }, 1000);
+
+  // Stop work when the client disconnects
+  req.signal.addEventListener("abort", () => clearInterval(id));
+  // or call req.sseClose() when you are done
+});
+```
+
+```ts
+// Tune timing: heartbeat every 30s, reconnect after 5s (0 disables either)
+app.get("/events", sse({ heartbeat: 30_000, retry: 5_000 }), handler);
+```
+
+`req.sseSend(data, event?, id?)` accepts an object (JSON-encoded) or a string. Browsers reconnect automatically via `EventSource`; when the client disconnects, the stream is cancelled and the heartbeat is cleared.
 
 ---
 
@@ -923,6 +1006,8 @@ app.listen(3000);
 3. Handler executes
 4. `onAfterHandle` — after success (skipped on error)
 5. `onError` — only when handler throws
+
+Body parsing happens after the middleware chain, just before the handler runs, so middleware like `limit()` or `auth()` can reject before a body is buffered.
 
 ---
 

@@ -110,7 +110,7 @@ class ResponseBuilder {
 
   cookie(name: string, value: string, options?: { maxAge?: number; path?: string; domain?: string; secure?: boolean; httpOnly?: boolean; sameSite?: "Strict" | "Lax" | "None" }) {
     let cookieStr = `${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
-    if (options?.maxAge) cookieStr += `; Max-Age=${options.maxAge}`;
+    if (options?.maxAge !== undefined) cookieStr += `; Max-Age=${options.maxAge}`;
     if (options?.path) cookieStr += `; Path=${options.path}`;
     if (options?.domain) cookieStr += `; Domain=${options.domain}`;
     if (options?.secure) cookieStr += "; Secure";
@@ -146,8 +146,12 @@ const JSON_RESPONSE_HEADERS = { "Content-Type": "application/json" };
 const jsonResponse = (data: any, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: JSON_RESPONSE_HEADERS });
 
+// HEAD responses keep status/headers but must never send a body.
+const stripBody = (res: Response) =>
+  new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers });
+
 // Write methods — Set avoids the per-request array allocation in executeHandler.
-const WRITE_METHODS = new Set(["POST", "PUT", "PATCH"]);
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 // Normalize any handler/middleware result into a Response.
 const toResponse = (res: HandlerResult): Response => {
@@ -224,16 +228,20 @@ function extractSearch(url: string): string {
 }
 
 // ─── IP detection ──────────────────────────────────────────────────────────
-function detectIP(req: Request): string {
-  const forwarded = req.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const comma = forwarded.indexOf(",");
-    return comma === -1 ? forwarded.trim() : forwarded.slice(0, comma).trim();
+function detectIP(req: Request, trustProxy: boolean): string {
+  // Forwarded headers are user-controlled unless a trusted proxy sets them.
+  if (trustProxy) {
+    const forwarded = req.headers.get("x-forwarded-for");
+    if (forwarded) {
+      const comma = forwarded.indexOf(",");
+      return comma === -1 ? forwarded.trim() : forwarded.slice(0, comma).trim();
+    }
+    const real = req.headers.get("x-real-ip")
+      ?? req.headers.get("cf-connecting-ip")
+      ?? req.headers.get("x-client-ip");
+    if (real) return real;
   }
-  return req.headers.get("x-real-ip")
-    ?? req.headers.get("cf-connecting-ip")
-    ?? req.headers.get("x-client-ip")
-    ?? "127.0.0.1";
+  return (req as any).__socketIP ?? "127.0.0.1";
 }
 
 // ─── Zod → JSON Schema converter ────────────────────────────────────────────
@@ -422,8 +430,8 @@ function buildResponses(
   };
 }
 
-// Import validate from middleware — used to auto-wire body validation
-import { validate } from "./middleware";
+// Import validate from a Node-free module — used to auto-wire body validation
+import { validate } from "./validate";
 
 // ─── RouteOperation type ─────────────────────────────────────────────────────
 
@@ -479,12 +487,16 @@ export class Prince {
   private staticComposed: Map<string, Middleware[]> = new Map();
   // O(1) 405 detection: pathname → methods registered statically at that path
   private staticAllowed: Map<string, Set<string>> = new Map();
+  private static readonly ROUTE_CACHE_MAX = 5000;
+  private static readonly NOT_FOUND_CACHE_MAX = 1000;
   private routeCache = new Map<string, { 
     handler: RouteHandler; 
     params: Record<string, string>;
     middlewares: Middleware[];
     allowedMethods?: string[];
   }>();
+  // Negative route cache: repeated misses (scanners, bots) skip the trie walk.
+  private notFoundCache = new Map<string, true>();
   
   // Lifecycle hooks
   private onRequestHooks: OnRequest[] = [];
@@ -492,12 +504,32 @@ export class Prince {
   private onAfterHandleHooks: OnAfterHandle[] = [];
   private onErrorHooks: OnError[] = [];
 
-  constructor(private devMode = false) {}
+  // trustProxy defaults to false: X-Forwarded-For is client-controlled, so
+  // trusting it by default lets attackers spoof req.ip and bypass IP-based
+  // middleware. Pass prince(false, true) only when running behind a proxy you
+  // control that overwrites those headers.
+  //
+  // maxBodySize caps JSON/form bodies read by the core (10 MB default).
+  constructor(
+    private devMode = false,
+    private trustProxy = false,
+    private maxBodySize = 10 * 1024 * 1024
+  ) {}
+
+  // Lazy request helpers — parsed only if the handler actually reads them.
+  private installRequestProps(req: PrinceRequest, search: string) {
+    lazyProp(req, "query", () => new URLSearchParams(search));
+    lazyProp<Record<string, string>>(req, "cookies", () =>
+      parseCookies(req.headers.get("cookie") ?? "")
+    );
+    lazyProp<string>(req, "ip", () => detectIP(req, this.trustProxy));
+  }
 
   use(mw: Middleware) {
     this.middlewares.push(mw);
     // Invalidate caches — lazy composition in findRoute/matchRoute must pick up the new global
     this.routeCache.clear();
+    this.notFoundCache.clear();
     this.staticComposed.clear();
     this.router = null; // force trie rebuild so composedMiddlewares are re-baked at listen()
     return this;
@@ -535,6 +567,7 @@ export class Prince {
    */
   notFound(handler: (req: PrinceRequest) => HandlerResult) {
     this.notFoundHandler = handler;
+    this.notFoundCache.clear();
     return this;
   }
 
@@ -640,9 +673,11 @@ export class Prince {
       let methods = this.staticAllowed.get(path);
       if (!methods) { methods = new Set(); this.staticAllowed.set(path, methods); }
       methods.add(method);
+      if (method === "GET") methods.add("HEAD");
     }
     
     this.routeCache.clear();
+    this.notFoundCache.clear();
     this.router = null;
     return this;
   }
@@ -710,6 +745,7 @@ export class Prince {
 
     currentNode.handlers[route.method] = route.handler;
     currentNode.allowedMethods.add(route.method);
+    if (route.method === "GET") currentNode.allowedMethods.add("HEAD");
     // Pre-compose: global middlewares are not yet known at build time for dynamic
     // routes (they're composed in buildRouter after all routes are inserted).
     // We store route-level middlewares here; final composition happens in
@@ -727,6 +763,24 @@ export class Prince {
     return [...this.middlewares, ...routeMW];
   }
 
+  // Bounded LRU insert for routeCache. Without a cap, every unique dynamic URL
+  // (e.g. /items/1, /items/2, ...) would be cached forever → memory leak.
+  private cacheRoute(key: string, value: any) {
+    if (this.routeCache.size >= Prince.ROUTE_CACHE_MAX) {
+      const oldest = this.routeCache.keys().next().value;
+      if (oldest !== undefined) this.routeCache.delete(oldest);
+    }
+    this.routeCache.set(key, value);
+  }
+
+  private rememberNotFound(key: string) {
+    if (this.notFoundCache.size >= Prince.NOT_FOUND_CACHE_MAX) {
+      const oldest = this.notFoundCache.keys().next().value;
+      if (oldest !== undefined) this.notFoundCache.delete(oldest);
+    }
+    this.notFoundCache.set(key, true);
+  }
+
   private findRoute(method: string, pathname: string): { 
     handler: RouteHandler; 
     params: Record<string, string>;
@@ -734,9 +788,15 @@ export class Prince {
     allowedMethods?: string[];
   } | null {
     const cacheKey = `${method}:${pathname}`;
-    
+
+    if (this.notFoundCache.has(cacheKey)) return null;
+
     if (this.routeCache.has(cacheKey)) {
-      return this.routeCache.get(cacheKey)!;
+      const hit = this.routeCache.get(cacheKey)!;
+      // Refresh recency so the least-recently-used entry is evicted first.
+      this.routeCache.delete(cacheKey);
+      this.routeCache.set(cacheKey, hit);
+      return hit;
     }
 
     // Static route — one O(1) lookup covers both the hit and the 405 case.
@@ -748,20 +808,24 @@ export class Prince {
         const composed = this.staticComposed.get(cacheKey)
           ?? this.composeMW(this.staticMiddlewares.get(cacheKey) ?? []);
         const result = { handler: staticHandler, params: {}, middlewares: composed };
-        this.routeCache.set(cacheKey, result);
+        this.cacheRoute(cacheKey, result);
         return result;
       }
       // Path exists but this method isn't registered on it → 405
       const r = { handler: null as any, params: {}, middlewares: [], allowedMethods: [...allowed] };
-      this.routeCache.set(cacheKey, r);
+      this.cacheRoute(cacheKey, r);
       return r;
     }
 
     // Radix tree lookup — 405 detected inside matchRoute via allowedMethods
     const segments = pathname === "/" ? [""] : pathname.split("/").slice(1);
     const result = this.matchRoute(this.buildRouter(), segments, method);
-    
-    this.routeCache.set(cacheKey, result!);
+
+    if (!result) {
+      this.rememberNotFound(cacheKey);
+      return null;
+    }
+    this.cacheRoute(cacheKey, result);
     return result;
   }
 
@@ -796,17 +860,24 @@ export class Prince {
 
 
   private matchRoute(node: RadixNode, segments: string[], method: string, params: Record<string, string> = {}, index = 0): { handler: RouteHandler; params: Record<string, string>; middlewares: Middleware[]; allowedMethods?: string[] } | null {
+    // Remember a 405 candidate but keep searching sibling branches. A static
+    // path or param can match the URL while a different branch has the handler
+    // for this method (e.g. GET /users/new vs POST /users/:id).
+    let fallback: { handler: RouteHandler; params: Record<string, string>; middlewares: Middleware[]; allowedMethods?: string[] } | null = null;
+
     if (index === segments.length) {
       const handler = node.handlers[method];
       if (typeof handler === "function") {
         // Use pre-baked composed array if available, else compose lazily
         const middlewares = node.composedMiddlewares[method]
           ?? this.composeMW(node.middlewares[method] ?? []);
-        return { handler, params, middlewares };
+        // Snapshot params: the caller restores its own mutable copy after
+        // backtracking, which would otherwise strip params from this result.
+        return { handler, params: { ...params }, middlewares };
       }
       // Path matched but wrong method — surface allowed methods for 405
       if (node.allowedMethods.size > 0) {
-        return { handler: null as any, params, middlewares: [], allowedMethods: [...node.allowedMethods] };
+        return { handler: null as any, params: { ...params }, middlewares: [], allowedMethods: [...node.allowedMethods] };
       }
       return null;
     }
@@ -817,7 +888,8 @@ export class Prince {
       if (!child.paramName && !child.isWildcard && !child.isCatchAll) {
         if (child.pattern === segment) {
           const result = this.matchRoute(child, segments, method, params, index + 1);
-          if (result) return result;
+          if (result?.handler) return result;
+          if (result) fallback ??= result;
         }
       }
     }
@@ -825,67 +897,132 @@ export class Prince {
     for (const child of node.children) {
       if (child.paramName) {
         const saved = params[child.paramName];
-        params[child.paramName] = segment;
+        let decoded: string;
+        try { decoded = decodeURIComponent(segment); } catch { decoded = segment; }
+        // Encoded slashes/backslashes or NUL would let one segment masquerade
+        // as several (route confusion) — treat them as an ordinary miss.
+        if (decoded.includes("/") || decoded.includes("\\") || decoded.includes("\0")) continue;
+        params[child.paramName] = decoded;
         const result = this.matchRoute(child, segments, method, params, index + 1);
-        if (result) return result;
         if (saved === undefined) delete params[child.paramName];
         else params[child.paramName] = saved;
+        if (result?.handler) return result;
+        if (result) fallback ??= result;
       }
     }
 
     for (const child of node.children) {
       if (child.isWildcard) {
         const result = this.matchRoute(child, segments, method, params, index + 1);
-        if (result) return result;
+        if (result?.handler) return result;
+        if (result) fallback ??= result;
       }
     }
 
     for (const child of node.children) {
       if (child.isCatchAll) {
+        // Capture the remaining URL as params["*"], e.g. /files/** on
+        // /files/css/main.css → { "*": "css/main.css" }.
+        const saved = params["*"];
+        const rawTail = segments.slice(index).join("/");
+        try {
+          params["*"] = rawTail === "" ? "" : rawTail.split("/").map(s => decodeURIComponent(s)).join("/");
+        } catch {
+          params["*"] = rawTail;
+        }
+
         const handler = child.handlers[method];
         if (typeof handler === "function") {
           const middlewares = child.composedMiddlewares[method]
             ?? this.composeMW(child.middlewares[method] ?? []);
-          return { handler, params, middlewares };
+          return { handler, params: { ...params }, middlewares };
         }
         if (child.allowedMethods.size > 0) {
-          return { handler: null as any, params, middlewares: [], allowedMethods: [...child.allowedMethods] };
+          fallback ??= { handler: null as any, params: { ...params }, middlewares: [], allowedMethods: [...child.allowedMethods] };
         }
+
+        if (saved === undefined) delete params["*"];
+        else params["*"] = saved;
       }
     }
 
-    return null;
+    return fallback;
   }
 
-  private async parseBody(req: Request): Promise<any> {
-    const ct = req.headers.get("content-type") || "";
-    
+  // Read a text body while enforcing maxBodySize, including chunked requests
+  // that omit Content-Length. Rejecting early prevents an unbounded buffer.
+  private async readCappedText(req: Request): Promise<string> {
+    const tooLarge = () =>
+      Object.assign(new Error("Payload Too Large"), { status: 413 });
+
+    const declared = Number(req.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > this.maxBodySize) throw tooLarge();
+
+    if (!req.body) return "";
+
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
     try {
-      if (ct.includes("application/json")) {
-        return await req.json();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > this.maxBodySize) {
+          await reader.cancel().catch(() => {});
+          throw tooLarge();
+        }
+        chunks.push(value);
       }
-
-      if (ct.includes("application/x-www-form-urlencoded")) {
-        const text = await req.text();
-        return Object.fromEntries(new URLSearchParams(text));
-      }
-
-      // Do NOT consume multipart/form-data here — handlers like upload()
-      // need to call req.formData() themselves on the unconsumed stream.
-      // executeHandler sets req.files/req.parsedBody only for json/urlencoded.
-      if (ct.startsWith("multipart/form-data")) {
-        return null;
-      }
-
-      if (ct.startsWith("text/")) {
-        return await req.text();
-      }
-    } catch (error) {
-      console.error("Body parsing error:", error);
-      return null;
+    } finally {
+      reader.releaseLock?.();
     }
 
-    return null;
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      buf.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(buf);
+  }
+
+  // Returns whether a body was present and its parsed value. A dedicated flag is
+  // needed because JSON `false` / `0` / `""` / `null` are valid bodies but falsy.
+  private async parseBody(req: Request): Promise<{ present: boolean; value?: any; error?: unknown }> {
+    const ct = req.headers.get("content-type") || "";
+
+    if (ct.includes("application/json")) {
+      const text = await this.readCappedText(req);
+      if (text === "") return { present: false };
+      try {
+        return { present: true, value: JSON.parse(text) };
+      } catch {
+        // Deferred so middleware like limit() can still reject (e.g. 413)
+        // before the bad JSON becomes a 400.
+        return { present: false, error: Object.assign(new Error("Invalid JSON"), { status: 400 }) };
+      }
+    }
+
+    if (ct.includes("application/x-www-form-urlencoded")) {
+      const text = await this.readCappedText(req);
+      return text
+        ? { present: true, value: Object.fromEntries(new URLSearchParams(text)) }
+        : { present: false };
+    }
+
+    // Do NOT consume multipart/form-data here — handlers like upload()
+    // need to call req.formData() themselves on the unconsumed stream.
+    if (ct.startsWith("multipart/form-data")) {
+      return { present: false };
+    }
+
+    if (ct.startsWith("text/")) {
+      const text = await this.readCappedText(req);
+      return text ? { present: true, value: text } : { present: false };
+    }
+
+    return { present: false };
   }
 
   private async executeHandler(
@@ -897,30 +1034,8 @@ export class Prince {
     method: string,
     pathname: string
   ): Promise<Response> {
-    req.params = params;
-    // Lazy URLSearchParams — only parsed if handler accesses req.query
-    lazyProp(req, "query", () => new URLSearchParams(search));
-
-    // Lazy cookies — only parsed if handler accesses req.cookies
-    lazyProp<Record<string, string>>(req, "cookies", () =>
-      parseCookies(req.headers.get("cookie") ?? "")
-    );
-
-    // Lazy IP — only resolved if handler accesses req.ip
-    lazyProp<string>(req, "ip", () => detectIP(req));
-
-    // Only parse body if it hasn't been parsed by middleware already
-    if (WRITE_METHODS.has(req.method) && !req.parsedBody) {
-      const parsed = await this.parseBody(req);
-      if (parsed) {
-        if (typeof parsed === "object" && "files" in parsed && "fields" in parsed) {
-          req.parsedBody = parsed.fields;
-          req.files = parsed.files;
-        } else {
-          req.parsedBody = parsed;
-        }
-      }
-    }
+    // Clone so middleware/handlers mutating req.params can't corrupt the cached copy.
+    req.params = { ...params };
 
     // Call onBeforeHandle hooks
     for (const hook of this.onBeforeHandleHooks) {
@@ -930,10 +1045,25 @@ export class Prince {
     // routeMiddlewares is already composed ([globals..., routeMW...]) — no spread needed
     const allMiddlewares = routeMiddlewares;
 
+    // Run the handler at most once per request. A middleware that calls next()
+    // without returning its result would otherwise fall through and run it again.
+    let handled: Promise<Response> | undefined;
+    const runHandler = () => (handled ??= (async () => {
+      // Parse the body only after middleware has had a chance to run, so
+      // limit()/auth() can reject before we buffer a large payload. `present`
+      // distinguishes "no body" from falsy payloads like false, 0, "", null.
+      if (WRITE_METHODS.has(req.method) && req.parsedBody === undefined) {
+        const { present, value, error } = await this.parseBody(req);
+        if (present) req.parsedBody = value;
+        if (error) throw error;
+      }
+      return toResponse(await handler(req));
+    })());
+
     let response: Response;
     if (allMiddlewares.length === 0) {
       // Fast path — no middleware: avoid the `next` closure entirely.
-      response = toResponse(await handler(req));
+      response = await runHandler();
     } else {
       let i = 0;
       const next = async (): Promise<Response> => {
@@ -941,7 +1071,7 @@ export class Prince {
           const result = await allMiddlewares[i++](req, next);
           if (result instanceof Response) return result;
         }
-        return toResponse(await handler(req));
+        return runHandler();
       };
 
       response = await next();
@@ -962,21 +1092,28 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
     const pn = pathname ?? extractPathname(rawUrl);
     const r = req as PrinceRequest;
     const method = req.method;
+    const search = extractSearch(rawUrl);
+
+    // Install lazy request helpers before anything runs so 404/405 middleware
+    // see the same req.query / req.cookies / req.ip as matched routes.
+    this.installRequestProps(r, search);
 
     // Call onRequest hooks
     for (const hook of this.onRequestHooks) {
       await hook(r);
     }
 
-    const routeMatch = this.findRoute(method, pn);
-    
+    // HEAD is served by the GET handler; the body is stripped on the way out.
+    const routeMethod = method === "HEAD" ? "GET" : method;
+    const routeMatch = this.findRoute(routeMethod, pn);
+    const finish = method === "HEAD" ? stripBody : (res: Response) => res;
+
     if (!routeMatch) {
       // Trailing-slash redirect only runs when trimTrailingSlash() was registered.
       const trim = (this as any).middlewares.find((m: any) => m.__trimTrailingSlash);
       if (trim && pn.length > 1 && pn.endsWith("/")) {
-        const search = extractSearch(rawUrl);
         const trimmed = pn.slice(0, -1) + (search ? `?${search}` : "");
-        return new Response(null, { status: trim.__trimTrailingSlash, headers: { Location: trimmed } });
+        return finish(new Response(null, { status: trim.__trimTrailingSlash, headers: { Location: trimmed } }));
       }
 
       const notFound = async (): Promise<Response> => {
@@ -990,33 +1127,52 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
         return this.json({ error: "Not Found" }, 404);
       };
 
-      if (this.middlewares.length === 0) return notFound();
-      let i = 0;
-      const next = async (): Promise<Response> => {
-        while (i < this.middlewares.length) {
-          const result = await this.middlewares[i++](r, next);
-          if (result instanceof Response) return result;
-        }
-        return notFound();
-      };
-      return next();
+      return finish(await this.runGlobalMiddlewares(r, notFound));
     }
 
     if (routeMatch.allowedMethods && !routeMatch.handler) {
-      return new Response(
-        JSON.stringify({ error: "Method Not Allowed" }),
-        { 
-          status: 405, 
-          headers: { 
-            'Allow': routeMatch.allowedMethods.join(', '),
-            'Content-Type': 'application/json'
-          } 
-        }
-      );
+      const allow = routeMatch.allowedMethods.includes("GET") && !routeMatch.allowedMethods.includes("HEAD")
+        ? [...routeMatch.allowedMethods, "HEAD"]
+        : routeMatch.allowedMethods;
+
+      const notAllowed = async (): Promise<Response> =>
+        new Response(
+          JSON.stringify({ error: "Method Not Allowed" }),
+          {
+            status: 405,
+            headers: {
+              'Allow': allow.join(', '),
+              'Content-Type': 'application/json',
+            },
+          }
+        );
+
+      // Run global middleware too so CORS/etc. can short-circuit (preflight).
+      return finish(await this.runGlobalMiddlewares(r, notAllowed));
     }
 
-    const search = extractSearch(rawUrl);
-    return this.executeHandler(r, routeMatch.handler, routeMatch.params, search, routeMatch.middlewares, method, pn);
+    const response = await this.executeHandler(
+      r, routeMatch.handler, routeMatch.params, search, routeMatch.middlewares, routeMethod, pn
+    );
+    return finish(response);
+  }
+
+  // Runs global middleware with a terminal response producer. Used for 404/405
+  // so middleware like cors(), logger(), requestId() still apply.
+  private async runGlobalMiddlewares(
+    req: PrinceRequest,
+    terminal: () => Promise<Response>
+  ): Promise<Response> {
+    if (this.middlewares.length === 0) return terminal();
+    let i = 0;
+    const next = async (): Promise<Response> => {
+      while (i < this.middlewares.length) {
+        const result = await this.middlewares[i++](req, next);
+        if (result instanceof Response) return result;
+      }
+      return terminal();
+    };
+    return next();
   }
 
   // Internal dispatch: Bun.serve's fetch callback passes (request, server), so
@@ -1024,6 +1180,7 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
   // pathname in both the handler and the error fallback.
   private async _serve(req: Request, pathname: string): Promise<Response> {
     const method = req.method;
+    const finish = method === "HEAD" ? stripBody : (res: Response) => res;
 
     try {
       return await this.handleFetch(req, pathname);
@@ -1033,13 +1190,19 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
         await hook(err, req as PrinceRequest, pathname, method);
       }
 
-      if (this.errorHandler) return this.errorHandler(err, req as PrinceRequest);
+      // Tagged errors (e.g. invalid JSON → 400) map to their status.
+      const status = (err as any)?.status;
+      if (typeof status === "number" && status >= 400 && status < 600) {
+        return finish(this.json({ error: (err as Error).message }, status));
+      }
+
+      if (this.errorHandler) return finish(this.errorHandler(err, req as PrinceRequest));
       if (this.devMode) {
         const e = err as Error;
         console.error("Error:", err);
-        return this.json({ error: String(err), stack: e.stack }, 500);
+        return finish(this.json({ error: String(err), stack: e.stack }, 500));
       }
-      return this.json({ error: "Internal Server Error" }, 500);
+      return finish(this.json({ error: "Internal Server Error" }, 500));
     }
   }
 
@@ -1081,6 +1244,9 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
       operation: RouteOperation,
       ...args: (RouteHandler | Middleware)[]
     ) {
+      if (typeof args[args.length - 1] !== "function") {
+        throw new Error(`openapi().route() requires a handler for ${method.toUpperCase()} ${path}`);
+      }
       const m = method.toUpperCase();
       const { schema, responses: manualResponses, ...operationRest } = operation;
 
@@ -1168,7 +1334,11 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
         return ws;
       };
       ws.leave = (room: string) => {
-        rooms.get(room)?.delete(ws);
+        const set = rooms.get(room);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) rooms.delete(room);
+        }
         myRooms.delete(room);
         return ws;
       };
@@ -1192,7 +1362,11 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
     const leaveAllRooms = (ws: any) => {
       if (!ws?.__princeRooms) return;
       for (const room of ws.__princeRooms) {
-        rooms.get(room)?.delete(ws);
+        const set = rooms.get(room);
+        if (set) {
+          set.delete(ws);
+          if (set.size === 0) rooms.delete(room);
+        }
       }
       ws.__princeRooms.clear();
     };
@@ -1202,6 +1376,8 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
       fetch: (req, server) => {
         // Use fast path extract — avoids new URL() for the WS check
         const pathname = extractPathname(req.url);
+        // Real socket IP — only used for req.ip when trustProxy is disabled.
+        (req as any).__socketIP = server.requestIP(req)?.address;
 
         if (self.wsRoutes[pathname] && server.upgrade(req, {
           data: { path: pathname }
@@ -1246,4 +1422,5 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
   }
 }
 
-export const prince = (dev = false) => new Prince(dev);
+export const prince = (dev = false, trustProxy = false, maxBodySize?: number) =>
+  new Prince(dev, trustProxy, maxBodySize);

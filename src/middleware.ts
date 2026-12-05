@@ -1,9 +1,8 @@
 // princejs/middleware.ts
 import type { PrinceRequest } from "./prince";
-import type { z } from "zod";
 import { createHmac, randomUUID } from "node:crypto";
-import { extname, join, normalize, resolve, sep } from "node:path";
-import { readFile } from "node:fs/promises";
+import { extname, join, resolve, sep } from "node:path";
+import { readFile, realpath, stat } from "node:fs/promises";
 
 // Optional runtime deps are lazy-loaded so a plain `npm install princejs` stays
 // dependency-free. Using a feature that needs `jose` without installing it
@@ -22,7 +21,6 @@ const loadJose = async (feature: string) => {
   }
 };
 
-const normalizePath = (p: string) => normalize(resolve(p).replace(/\\/g, "/")).replace(/\/$/, "");
 // Fast pathname extract — avoids the full URL object for logging.
 const extractPathname = (url: string) => {
   const ss = url.indexOf("//");
@@ -203,7 +201,12 @@ export const etag = (options?: { weak?: boolean }) => {
 
     const ifNoneMatch = req.headers.get("if-none-match");
     if (ifNoneMatch === "*" || (ifNoneMatch && (ifNoneMatch === tag || ifNoneMatch.split(",").some((t) => t.trim() === tag)))) {
-      return new Response(null, { status: 304, headers: { ETag: tag } });
+      // Keep the original headers (CORS, Cache-Control, Vary, …) on the 304.
+      const headers = new Headers(response.headers);
+      headers.set("ETag", tag);
+      headers.delete("Content-Type");
+      headers.delete("Content-Length");
+      return new Response(null, { status: 304, headers });
     }
 
     if (existing) return response;
@@ -266,9 +269,13 @@ export const jwt = (key: Uint8Array, options?: { algorithms?: string[] }) => {
         
         req.user = payload; 
         
-      } catch (err) {
-        // 🔒 FIXED: Log error type but don't expose details to client
-        console.error("JWT Verification Failed: Invalid token");
+      } catch {
+        // A supplied-but-invalid token is an auth failure, not "anonymous".
+        // Missing Authorization still falls through so jwt() can be optional.
+        return new Response(
+          JSON.stringify({ error: "Invalid token" }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        );
       }
     }
     
@@ -278,127 +285,64 @@ export const jwt = (key: Uint8Array, options?: { algorithms?: string[] }) => {
 };
 
 // === RATE LIMIT ===
-// 🚀 PERFORMANCE: Improved cleanup logic and better memory management
+// Sliding-window log per IP. Unlike a fixed window, a client cannot send
+// `max` requests at the end of one window and `max` again at the start of the
+// next; timestamps are pruned as they age out.
 export const rateLimit = (max: number, window = 60) => {
-  const store: Record<string, number> = {};
-  let lastCleanup = Date.now();
-  
+  const windowMs = window * 1000;
+  const hits = new Map<string, number[]>();
+  let lastSweep = Date.now();
+
   return async (req: PrinceRequest, next: Next) => {
     const ip = req.ip || "127.0.0.1";
-    const bucket = Math.floor(Date.now() / (window * 1000));
-    const key = `${ip}:${bucket}`;
-    
-    store[key] = (store[key] || 0) + 1;
-    
-    if (store[key] > max) {
+    const now = Date.now();
+    let log = hits.get(ip);
+    if (!log) {
+      log = [];
+      hits.set(ip, log);
+    }
+
+    // Drop timestamps older than the window (kept sorted by push order).
+    let expired = 0;
+    while (expired < log.length && now - log[expired] >= windowMs) expired++;
+    if (expired > 0) log.splice(0, expired);
+
+    if (log.length >= max) {
+      const retryAfter = Math.max(1, Math.ceil((log[0] + windowMs - now) / 1000));
       return new Response(
-        JSON.stringify({ 
-          error: "Too many requests", 
-          retryAfter: window 
-        }), 
-        { 
+        JSON.stringify({
+          error: "Too many requests",
+          retryAfter
+        }),
+        {
           status: 429,
           headers: {
             "Content-Type": "application/json",
-            "Retry-After": String(window)
+            "Retry-After": String(retryAfter)
           }
         }
       );
     }
-    
-    // 🚀 Cleanup old entries every 10 seconds instead of random
-    if (Date.now() - lastCleanup > 10000) {
-      lastCleanup = Date.now();
-      const currentBucket = Math.floor(Date.now() / (window * 1000));
-      Object.keys(store).forEach(k => {
-        // Key format: `ip:bucket` — but IPv6 addresses contain ":" (e.g. "::1:12345").
-        // Use the LAST colon so IPv6 IPs still parse the bucket correctly.
-        const lastColon = k.lastIndexOf(":");
-        const bucket = parseInt(k.slice(lastColon + 1), 10);
-        if (!Number.isNaN(bucket) && currentBucket - bucket > 2) delete store[k];
-      });
+
+    log.push(now);
+
+    // Sweep idle IPs at most once per window so the hot path stays O(1).
+    if (now - lastSweep >= windowMs) {
+      lastSweep = now;
+      for (const [key, entries] of hits) {
+        if (entries.length === 0 || now - entries[entries.length - 1] >= windowMs) {
+          hits.delete(key);
+        }
+      }
     }
-    
+
     return next();
   };
 };
 
 // === VALIDATE ===
-export const validate = (schema: z.ZodSchema) => {
-  return async (req: any, next: Function) => {
-    let bodyData = req.parsedBody;
-    
-    // Mark that we've attempted to parse the body (even if validation fails)
-    let bodyParsed = false;
-    
-    // If parsedBody is not set, parse it now
-    if (!bodyData && ["POST", "PUT", "PATCH"].includes(req.method)) {
-      const ct = req.headers.get("content-type") || "";
-      
-      if (ct.includes("application/json")) {
-        try {
-          const clonedReq = req.clone();
-          const text = await clonedReq.text();
-          if (text) {
-            bodyData = JSON.parse(text);
-            bodyParsed = true;
-          }
-        } catch (parseError) {
-          return new Response(
-            JSON.stringify({ error: 'Invalid JSON' }),
-            { status: 400, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-      } else if (ct.includes("application/x-www-form-urlencoded")) {
-        try {
-          const clonedReq = req.clone();
-          const text = await clonedReq.text();
-          bodyData = Object.fromEntries(new URLSearchParams(text));
-          bodyParsed = true;
-        } catch (parseError) {
-          return new Response(
-            JSON.stringify({ error: 'Invalid form data' }),
-            { status: 400, headers: { 'Content-Type': 'application/json' } }
-          );
-        }
-      }
-    }
-    
-    // Validate the body data
-    if (bodyData) {
-      const result = schema.safeParse(bodyData);
-      
-      if (!result.success) {
-        // Set a flag to prevent double parsing even though validation failed
-        if (bodyParsed) {
-          req.parsedBody = bodyData; // Set the invalid data to prevent re-parsing
-        }
-        return new Response(
-          JSON.stringify({ 
-            error: 'Validation failed', 
-            details: result.error.issues.map(e => ({
-              path: e.path.join('.'),
-              message: e.message
-            }))
-          }),
-          { 
-            status: 400,
-            headers: { 'Content-Type': 'application/json' }
-          }
-        );
-      }
-      
-      req.parsedBody = result.data;
-      Object.defineProperty(req, 'body', { 
-        value: result.data,
-        writable: true,
-        configurable: true 
-      });
-    }
-    
-    return next();
-  };
-};
+// Implemented in ./validate (Node-free) so the core bundle stays edge-safe.
+export { validate } from "./validate";
 
 // === AUTH GUARD ===
 export const auth = (options?: { roles?: string[] }) => {
@@ -498,11 +442,12 @@ export const compress = (options?: {
       });
     }
     
-    // Bun.gzipSync for the Bun runtime, node:zlib everywhere else (Node/Deno via
-    // node compatibility). Keeps the middleware portable across runtimes.
-    const gzip = (globalThis as any).Bun?.gzipSync
-      ?? (await import("node:zlib")).gzipSync;
-    const compressed = gzip(new Uint8Array(body));
+    // Prefer Bun's async gzip so compression doesn't block the event loop.
+    // Fall back to node:zlib for Node/Deno via node compatibility.
+    const bun = (globalThis as any).Bun;
+    const compressed = bun?.gzip
+      ? await bun.gzip(new Uint8Array(body))
+      : (await import("node:zlib")).gzipSync(new Uint8Array(body));
     
     const headers = new Headers(response.headers);
     headers.delete("Content-Length");
@@ -550,7 +495,8 @@ export const session = (options: {
     
     if (cookies) {
       // Match an optionally-signed `id.signature` session cookie.
-      const match = cookies.match(new RegExp(`${cookieName}=([^;]+)`));
+      const safeName = cookieName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = cookies.match(new RegExp(`${safeName}=([^;]+)`));
       const value = match?.[1];
       if (value) {
         const dot = value.indexOf(".");
@@ -567,9 +513,18 @@ export const session = (options: {
       }
     }
     
-    if (sessionId && sessions.has(sessionId)) {
-      req.session = sessions.get(sessionId);
-    } else {
+    if (sessionId) {
+      const existing = sessions.get(sessionId);
+      // Expired sessions must not stay valid until the 5-minute sweep.
+      if (existing && (!existing._expires || existing._expires > Date.now())) {
+        req.session = existing;
+      } else {
+        sessions.delete(sessionId);
+        sessionId = undefined;
+      }
+    }
+
+    if (!sessionId) {
       sessionId = randomUUID();
       req.session = { _expires: Date.now() + maxAge * 1000 };
     }
@@ -639,18 +594,33 @@ export const secureHeaders = (options?: {
 // === REQUEST TIMEOUT ===
 export const timeout = (ms: number, message = "Request Timeout") => {
   return async (req: PrinceRequest, next: Next) => {
+    // Expose an AbortSignal so long-running handlers/fetches can stop cleanly.
+    // Request.signal is a prototype getter, so shadow it with an own property.
+    const controller = new AbortController();
+    try {
+      Object.defineProperty(req, "signal", {
+        value: controller.signal,
+        configurable: true,
+      });
+    } catch {
+      // Some runtimes lock the property down; timeout still returns 408.
+    }
+    req.abort = () => controller.abort();
+
     let timer: ReturnType<typeof setTimeout>;
     const timeoutPromise = new Promise<Response>((resolve) => {
-      timer = setTimeout(() => resolve(
-        new Response(JSON.stringify({ error: message }), {
-          status: 408,
-          headers: { "Content-Type": "application/json" }
-        })
-      ), ms);
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(
+          new Response(JSON.stringify({ error: message }), {
+            status: 408,
+            headers: { "Content-Type": "application/json" }
+          })
+        );
+      }, ms);
     });
     try {
-      const result = await Promise.race([next(), timeoutPromise]);
-      return result;
+      return await Promise.race([next(), timeoutPromise]);
     } finally {
       clearTimeout(timer!);
     }
@@ -710,6 +680,8 @@ const MIME_TYPES: Record<string, string> = {
 // Cloudflare's Node compat. Bun.file is bun-only; fs keeps this cross-runtime.
 export const serveStatic = (root: string) => {
   const base = resolve(root);
+  let baseReal: string | undefined;
+
   return async (req: PrinceRequest, next: Next) => {
     if (req.method !== "GET" && req.method !== "HEAD") return next();
     let pathname = "/";
@@ -722,18 +694,66 @@ export const serveStatic = (root: string) => {
     // Guard against path traversal ("/../secret.txt" must stay inside root).
     if (filePath !== base && !filePath.startsWith(base + sep)) return next();
 
+    if (!baseReal) baseReal = await realpath(base).catch(() => base);
+    const rootReal = baseReal;
+
     for (const candidate of [filePath, join(filePath, "index.html")]) {
       try {
-        const content = await readFile(candidate);
-        if (content !== undefined) {
-          const ext = extname(candidate).toLowerCase();
-          return new Response(content, {
-            status: 200,
-            headers: {
-              "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
-            },
-          });
+        // Resolve symlinks and re-check so a link inside the root cannot point
+        // outside it (e.g. /public/link -> /etc/passwd).
+        const real = await realpath(candidate);
+        if (real !== rootReal && !real.startsWith(rootReal + sep)) continue;
+
+        const info = await stat(real);
+        if (!info.isFile()) continue;
+
+        const ext = extname(real).toLowerCase();
+        const etag = `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
+        const lastModified = new Date(info.mtimeMs).toUTCString();
+        const headers = new Headers({
+          "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+          "ETag": etag,
+          "Last-Modified": lastModified,
+          "Accept-Ranges": "bytes",
+        });
+
+        // Conditional GET — browsers revalidate without refetching the body.
+        if (req.headers.get("if-none-match") === etag) {
+          return new Response(null, { status: 304, headers });
         }
+
+        let start = 0;
+        let end = info.size - 1;
+        let status = 200;
+
+        const range = req.headers.get("range");
+        const rangeMatch = range?.match(/^bytes=(\d*)-(\d*)$/);
+        if (rangeMatch && (rangeMatch[1] || rangeMatch[2])) {
+          start = rangeMatch[1] ? Number(rangeMatch[1]) : Math.max(0, info.size - Number(rangeMatch[2]));
+          end = rangeMatch[2] && rangeMatch[1] ? Number(rangeMatch[2]) : info.size - 1;
+          end = Math.min(end, info.size - 1);
+          if (start > end || start >= info.size) {
+            headers.set("Content-Range", `bytes */${info.size}`);
+            return new Response(null, { status: 416, headers });
+          }
+          status = 206;
+          headers.set("Content-Range", `bytes ${start}-${end}/${info.size}`);
+        }
+
+        const length = end - start + 1;
+        headers.set("Content-Length", String(length));
+
+        if (req.method === "HEAD") {
+          return new Response(null, { status, headers });
+        }
+
+        // Bun.file streams from disk lazily; readFile is the portable fallback.
+        const bunFile = (globalThis as any).Bun?.file?.(real);
+        const body = bunFile
+          ? (status === 206 ? bunFile.slice(start, end + 1) : bunFile)
+          : (await readFile(real)).subarray(start, end + 1);
+
+        return new Response(body, { status, headers });
       } catch {
         // File not found or not readable, try next candidate.
       }
