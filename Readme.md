@@ -3,7 +3,7 @@
 # 👑 PrinceJS
 
 **Ultra-clean, modern & minimal Bun web framework.**  
-Built by a 14-year-old Nigerian developer (started at 13 — every line since). Among the top three in performance.
+Built by a 14-year-old Nigerian developer (started at 13 — every line since). Benchmarks below are reproducible, not a universal ranking.
 
 [![npm version](https://img.shields.io/npm/v/princejs?style=flat-square)](https://www.npmjs.com/package/princejs)
 [![GitHub stars](https://img.shields.io/github/stars/MatthewTheCoder1218/princejs?style=flat-square)](https://github.com/MatthewTheCoder1218/princejs)
@@ -18,25 +18,25 @@ Built by a 14-year-old Nigerian developer (started at 13 — every line since). 
 
 ## ⚡ Performance
 
-Benchmarked with `oha -c 100 -z 30s` on a clean Windows 10 machine — one warmed server per framework, 5 sustained reps each, averaged. All five then ran on Bun 1.4.2, answering the same JSON route:
+Local benchmark: `oha 1.11 -c 100 -z 30s`, five warmed servers, five sustained reps each, run in the same session with the pinned `bench/` dependencies. All five ran on Bun 1.4.2 on a Windows 10 machine with an Intel Core i7-6600U, answering the same JSON route. These numbers are hardware-specific and compare only these five frameworks. Reproduce with `bun run bench` from the repo root (the script builds first), or run `cd bench && bun install && bun run bench` if you already built. Override `BENCH_DURATION_S`, `BENCH_REPS`, or `BENCH_WARMUP_S` for a quicker local check.
 
-| Framework | Avg Req/s | Peak Req/s |
-|-----------|----------:|-----------:|
-| Elysia | 27,723 | 45,966 |
-| Hono | 23,317 | 38,983 |
-| **PrinceJS** | **20,984** | **35,582** |
-| Fastify | 16,549 | 25,211 |
-| Express | 13,946 | 22,546 |
+| Framework | Median Req/s | Peak Req/s |
+|-----------|-------------:|-----------:|
+| Elysia | 19,227 | 35,269 |
+| Hono | 15,135 | 31,204 |
+| **PrinceJS** | **11,171** | **29,674** |
+| Fastify | 10,151 | 21,005 |
+| Express | 8,288 | 16,453 |
 
-> PrinceJS is **1.5× faster than Express**, within 10% of Hono, and ships with **zero runtime dependencies**.
+> In this run, PrinceJS was **1.35× faster than Express**, behind Hono and Elysia, and ships with **zero runtime dependencies**. Latency and throughput vary with hardware; rerun the script before using these numbers in a decision.
 
 **Bundle size** (main entry, minified + gzipped):
 
 | Package | Minified | Minified + Gzipped |
 |---------|---------:|-------------------:|
-| **PrinceJS** | **17.1 kB** | **5.9 kB** |
+| **PrinceJS** | **21.5 kB** | **7.2 kB** |
 
-> That's the complete framework — core + middleware — measured the same way as your own size report.
+> Main entry (`princejs`) only, with `zod` and `jose` external. Middleware, JSX, helpers, and adapters are separate entry points, so you only pay for what you import.
 
 ---
 
@@ -81,6 +81,56 @@ app.get("/files/**", (req) => ({ path: req.params?.["*"] }));
 - JSON/form bodies are parsed for `POST`, `PUT`, `PATCH`, and `DELETE`.
 - Encoded slashes (`%2F`) inside a `:param` are rejected as a miss so one segment can't impersonate several.
 
+### Schema-typed routes
+
+Add a `schema` to any route and Zod drives both runtime validation and TypeScript types:
+
+```ts
+import { prince } from "princejs";
+import { z } from "zod";
+
+const app = prince();
+
+app.post("/users", {
+  schema: {
+    body: z.object({ name: z.string().min(2) }),
+    response: z.object({ id: z.string(), name: z.string() }),
+  },
+}, (req) => {
+  const name = req.parsedBody.name; // string
+  return { id: crypto.randomUUID(), name }; // return type is checked
+});
+```
+
+- `schema.body`, `schema.query`, and `schema.params` are validated before the handler runs.
+- Invalid input returns `400 { error: "Validation failed", details }`.
+- `req.parsedBody`, `req.query`, and `req.params` are inferred from the schemas.
+- Routes without a `schema` keep the classic types: `req.query` is `URLSearchParams`, `req.params` is `Record<string, string> | undefined`.
+- Use `app.route("METHOD", path, opts, handler)` for non-standard methods.
+
+---
+
+## Choosing PrinceJS
+
+PrinceJS is a Bun-first framework that keeps routing, middleware, validation, OpenAPI, WebSockets, JSX, SQLite helpers, and deploy adapters in one package. It is a good fit when:
+
+- You are building a Bun app and want batteries included without assembling ten packages.
+- You want schema-typed routes and a typed client without code generation.
+- You want one API for auth, sessions, rate limits, CORS, CSRF, uploads, SSE, and WebSockets.
+- You value a small dependency surface: the core has no runtime dependencies.
+
+Pick a different tool when one of these matters more:
+
+| You need | Better fit |
+|---|---|
+| A large, mature middleware/plugin ecosystem and first-class multi-runtime edge support | **Hono** |
+| Maximum Bun throughput, Eden-style end-to-end types, and a Bun-native plugin ecosystem | **Elysia** |
+| A Node-first framework with a mature ecosystem and enterprise tooling | **Express** or **Fastify** |
+
+In our local five-framework benchmark, PrinceJS was behind Hono and Elysia and ahead of Fastify and Express. That makes it a reasonable choice for integrated features and ergonomics, not a claim that it is the fastest framework everywhere. See [Performance](#-performance) and run the benchmark yourself.
+
+Ready to build? Jump to the [recipes](#-recipes) for SQLite CRUD, JWT auth, and WebSockets/upload.
+
 ---
 
 ## 🧰 Features
@@ -88,6 +138,7 @@ app.get("/files/**", (req) => ({ path: req.params?.["*"] }));
 | Feature | Import |
 |---------|--------|
 | Routing, Route Grouping, WebSockets (rooms & broadcast), Custom 404, OpenAPI, Plugins, Lifecycle Hooks, Cookies, IP | `princejs` |
+| Schema-typed routes (Zod body/query/params validation + response inference) | `princejs` |
 | CORS, Logger, JWT, JWKS, Auth, Rate Limit, Validate, Compress, Session, API Key, Secure Headers, CSRF Protection, Timeout, Request ID, IP Restriction, Static Files, Trim Trailing Slash, ETag / 304 Caching, Body Size Limit, Middleware Combinators (`every`, `some`, `except`), `guard()` | `princejs/middleware` |
 | File Uploads, SSE, Streaming, In-memory Cache, Input Sanitization, Environment Validation, Response Helpers | `princejs/helpers` |
 | Cron Scheduler | `princejs/scheduler` |
@@ -710,6 +761,8 @@ app.post(
 );
 ```
 
+`guard()` is runtime middleware; TypeScript cannot carry its validation result into the next handler. For an inferred `req.parsedBody` type, use the route schema form instead: `app.post(path, { schema: { body } }, handler)`.
+
 ---
 
 ## 📁 Static Files
@@ -931,13 +984,14 @@ app.listen(3000);
 `api.route()` does three things at once:
 
 - ✅ Registers the route on PrinceJS
-- ✅ Auto-wires body validation — no separate middleware needed
+- ✅ Auto-wires body/query/params validation — no separate middleware needed
 - ✅ Writes the full OpenAPI spec entry
 
 | `schema` key | Runtime effect | Scalar docs |
 |---|---|---|
 | `body` | ✅ Validates & rejects bad requests | ✅ requestBody model |
-| `query` | — | ✅ Typed query params |
+| `query` | ✅ Validates & coerces | ✅ Typed query params |
+| `params` | ✅ Validates | ✅ Path params (string schemas) |
 | `response` | — | ✅ 200 response model |
 
 > Routes on `app.get()` / `app.post()` stay private — they never appear in the docs.
@@ -1028,26 +1082,51 @@ The custom response is always served with status `404`. Routes that exist still 
 ## 🔒 End-to-End Type Safety
 
 ```ts
-import { createClient, type PrinceApiContract } from "princejs/client";
+import { createClient, defineContract } from "princejs/client";
+import { z } from "zod";
 
-type ApiContract = {
+const ApiContract = defineContract({
   "GET /users/:id": {
-    params: { id: string };
-    response: { id: string; name: string };
-  };
+    params: z.object({ id: z.string() }),
+    query: z.object({ verbose: z.coerce.boolean().optional() }),
+    response: z.object({ id: z.string(), name: z.string() }),
+  },
   "POST /users": {
-    body: { name: string };
-    response: { id: string; ok: boolean };
-  };
-};
+    body: z.object({ name: z.string().min(1) }),
+    response: z.object({ id: z.string(), ok: z.boolean() }),
+  },
+});
 
-const client = createClient<ApiContract>("http://localhost:3000");
+const client = createClient<typeof ApiContract>("http://localhost:3000");
 
 const user = await client.get("/users/:id", { params: { id: "42" } });
 console.log(user.name); // typed as string ✅
 
 const created = await client.post("/users", { body: { name: "Alice" } });
 console.log(created.id); // typed as string ✅
+```
+
+`defineContract` preserves the Zod schema types; the client infers params, query, body, and response with `z.infer`. Plain object contracts still work if you do not need runtime validation on the server.
+
+Pair this with schema-typed server routes for a shared contract:
+
+```ts
+// shared.ts
+export const ApiContract = defineContract({
+  "GET /users/:id": {
+    params: z.object({ id: z.string() }),
+    response: z.object({ id: z.string(), name: z.string() }),
+  },
+});
+
+// server.ts
+app.get("/users/:id", { schema: ApiContract["GET /users/:id"] }, (req) => ({
+  id: req.params.id,
+  name: "Alice",
+}));
+
+// client.ts
+const client = createClient<typeof ApiContract>("http://localhost:3000");
 ```
 
 ---
@@ -1266,6 +1345,211 @@ app.listen(3000);
 
 ---
 
+## 🧑‍🍳 Recipes
+
+Three small, copy-paste starting points. Each one is a complete server file.
+
+### 1. SQLite CRUD
+
+```bash
+bun add princejs zod
+```
+
+```ts
+// todos.ts
+import { prince } from "princejs";
+import { db } from "princejs/db";
+import { z } from "zod";
+
+const app = prince();
+const todos = db.sqlite("app.sqlite", `
+  CREATE TABLE IF NOT EXISTS todos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0
+  )
+`);
+
+const Todo = z.object({
+  id: z.number(),
+  title: z.string(),
+  done: z.boolean(),
+});
+const Params = z.object({ id: z.coerce.number().int().positive() });
+
+const toTodo = (row: any) => ({
+  id: Number(row.id),
+  title: String(row.title),
+  done: row.done === 1,
+});
+
+app.get("/todos", {
+  schema: { response: z.array(Todo) },
+}, () => todos.query("SELECT * FROM todos ORDER BY id").map(toTodo));
+
+app.post("/todos", {
+  schema: {
+    body: z.object({ title: z.string().min(1) }),
+    response: Todo,
+  },
+}, (req) => {
+  const result = todos.run("INSERT INTO todos (title) VALUES (?)", [
+    req.parsedBody.title,
+  ]);
+  const row = todos.get("SELECT * FROM todos WHERE id = ?", [result.lastInsertRowid]);
+  return toTodo(row);
+});
+
+app.get("/todos/:id", {
+  schema: { params: Params, response: Todo },
+}, (req) => {
+  const row = todos.get("SELECT * FROM todos WHERE id = ?", [req.params.id]);
+  if (!row) return new Response("Not found", { status: 404 });
+  return toTodo(row);
+});
+
+app.put("/todos/:id", {
+  schema: {
+    params: Params,
+    body: z.object({ title: z.string().min(1), done: z.boolean() }),
+    response: Todo,
+  },
+}, (req) => {
+  todos.run("UPDATE todos SET title = ?, done = ? WHERE id = ?", [
+    req.parsedBody.title,
+    req.parsedBody.done ? 1 : 0,
+    req.params.id,
+  ]);
+  const row = todos.get("SELECT * FROM todos WHERE id = ?", [req.params.id]);
+  if (!row) return new Response("Not found", { status: 404 });
+  return toTodo(row);
+});
+
+app.delete("/todos/:id", {
+  schema: { params: Params, response: z.object({ deleted: z.boolean() }) },
+}, (req) => {
+  const result = todos.run("DELETE FROM todos WHERE id = ?", [req.params.id]);
+  return { deleted: result.changes > 0 };
+});
+
+app.listen(3000);
+```
+
+```bash
+bun run todos.ts
+curl -X POST localhost:3000/todos \
+  -H 'content-type: application/json' \
+  -d '{"title":"Ship the docs"}'
+```
+
+`/todos/:id` uses `z.coerce.number()`, so the path string becomes a `number` before the handler runs.
+
+### 2. JWT auth
+
+```bash
+bun add princejs zod jose
+```
+
+```ts
+// auth.ts
+import { prince } from "princejs";
+import { auth, jwt, signJWT } from "princejs/middleware";
+import { z } from "zod";
+
+const secret = new TextEncoder().encode(
+  process.env.JWT_SECRET ?? "dev-only-secret-change-me"
+);
+const app = prince();
+
+// Verifies any supplied Bearer token and sets req.user.
+app.use(jwt(secret));
+
+app.post("/login", {
+  schema: {
+    body: z.object({
+      email: z.string().email(),
+      password: z.string().min(1),
+    }),
+    response: z.object({ token: z.string() }),
+  },
+}, async (req) => {
+  // Demo only: replace with a database lookup and a real password hash check.
+  if (req.parsedBody.password !== "correct-horse") {
+    return new Response(JSON.stringify({ error: "Invalid credentials" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  const token = await signJWT(
+    { sub: req.parsedBody.email, role: "user" },
+    secret,
+    "1h"
+  );
+  return { token };
+});
+
+app.get("/me", auth(), (req) => ({ user: req.user }));
+
+app.listen(3000);
+```
+
+```bash
+bun run auth.ts
+TOKEN=$(curl -s localhost:3000/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"you@example.com","password":"correct-horse"}' | jq -r .token)
+curl localhost:3000/me -H "authorization: Bearer $TOKEN"
+```
+
+Use a real secret from the environment in production, and verify passwords with `Bun.password.verify()` instead of the demo check.
+
+### 3. WebSockets + upload
+
+```ts
+// chat-upload.ts
+import { prince } from "princejs";
+import { upload } from "princejs/helpers";
+
+const app = prince();
+
+app.ws("/chat", {
+  open(ws) {
+    ws.join("lobby");
+    ws.send("joined lobby");
+  },
+  message(ws, msg) {
+    ws.broadcast("lobby", msg);
+  },
+  close(ws) {
+    // Rooms are cleaned up automatically.
+  },
+});
+
+app.post("/upload", upload({
+  field: "file",
+  maxSize: 2 * 1024 * 1024,
+  allowedTypes: ["image/png", "image/jpeg"],
+}));
+
+app.listen(3000);
+```
+
+```js
+// Browser
+const ws = new WebSocket("ws://localhost:3000/chat");
+ws.onmessage = (event) => console.log(event.data);
+ws.onopen = () => ws.send("hello everyone");
+```
+
+```bash
+curl -F 'file=@photo.png' localhost:3000/upload
+```
+
+`upload()` validates type/size and returns file metadata. If you need to persist the file, use `req.formData()` in your own handler and write it with `Bun.write()`.
+
+---
+
 ## 📦 Installation
 
 ```bash
@@ -1274,13 +1558,15 @@ bun add princejs
 npm install princejs
 ```
 
+> **Versioning:** PrinceJS follows SemVer. Breaking changes ship only in major releases, features in minor releases, and fixes in patches. See [CHANGELOG.md](CHANGELOG.md).
+
 > **Zero runtime dependencies.** `zod` and `jose` are optional installs that are lazy-loaded only when you use the features that need them:
 > - `validate()`, `guard()`, and zod schemas in `openapi()` use whatever `zod` you already import to build your schemas — nothing extra to install.
 > - `jwt()`, `signJWT()`, and `jwks()` print a one-line install command (`npm install jose`) the first time you use them if `jose` isn't installed. Nothing else requires it, so a plain `npm install princejs` stays tiny.
 
 **Run it on other runtimes too:**
 
-- Bun is the native runtime — `app.listen()` and `princejs/db` (which uses `bun:sqlite`) require Bun.
+- Requires **Bun ≥ 1.1.0** for the native server and Bun-only features. `app.listen()` and `princejs/db` (which uses `bun:sqlite`) require Bun.
 - Everything else — routing, middleware, helpers, JSX — runs on **Node.js, Deno, and Cloudflare Workers**. Both ESM `import` and CommonJS `require()` work from Node ≥ 20.17 (or 22+).
 - Use an adapter for a server entry point on another runtime:
   - Node: `princejs/node` (`toNode`, `toExpress`)
@@ -1299,6 +1585,8 @@ git clone https://github.com/MatthewTheCoder1218/princejs
 cd princejs
 bun install
 bun test
+bun run typecheck
+bun run build
 ```
 
 ---
@@ -1314,7 +1602,7 @@ bun test
 
 <div align="center">
 
-**PrinceJS: ~5kB. Hono-speed. Everything included. 👑**
+**PrinceJS: small, fast, and batteries included. 👑**
 
 *Built with ❤️ in Nigeria*
 

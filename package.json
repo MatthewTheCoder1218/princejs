@@ -1,7 +1,7 @@
 {
   "name": "princejs",
-  "version": "2.5.0",
-  "description": "An easy and fast backend framework that is among the top three — by a 14-year-old developer (started at 13), for developers.",
+  "version": "2.6.0",
+  "description": "An easy, fast Bun backend framework with schema-typed routes, OpenAPI, and a type-safe client — built by a 14-year-old developer (started at 13).",
   "main": "dist/prince.js",
   "types": "dist/prince.d.ts",
   "type": "module",
@@ -89,6 +89,8 @@
     "build": "bun run build:js && bun run build:cjs && bun run build:types",
     "prepare": "bun run build",
     "prepublishOnly": "bun run build",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "bench": "bun run build && cd bench && bun run bench",
     "test": "bun test",
     "test:watch": "bun test --watch"
   },
@@ -114,6 +116,10 @@
     "jose",
     "jwt"
   ],
+  "engines": {
+    "bun": ">=1.1.0",
+    "node": ">=20.17"
+  },
   "author": "Matthew Michael (MatthewTheCoder1218)",
   "license": "MIT",
   "repository": {

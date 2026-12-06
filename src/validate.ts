@@ -2,7 +2,7 @@
 // framework (prince.ts) can be bundled for edge runtimes (Cloudflare/Vercel).
 import type { z } from "zod";
 
-export const validate = (schema: z.ZodSchema) => {
+export const validate = <S extends z.ZodTypeAny>(schema: S) => {
   return async (req: any, next: Function) => {
     let bodyData = req.parsedBody;
 

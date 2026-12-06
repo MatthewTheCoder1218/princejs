@@ -13,7 +13,7 @@ import { toVercel } from "../src/adapters/vercel";
 import { toWorkers } from "../src/adapters/cloudflare";
 import { toDeno } from "../src/adapters/deno";
 import { toNode, toExpress } from "../src/adapters/node";
-import { createClient, type PrinceApiContract } from "../src/client";
+import { createClient, defineContract, type PrinceApiContract } from "../src/client";
 import { z } from "zod";
 
 // ==========================================
@@ -2114,6 +2114,39 @@ describe("Client - End-to-End Type Safety", () => {
 
     const data = await client.delete("/items/:id", { params: { id: "x" } });
     expect(data.deleted).toBe(true);
+
+    server.stop();
+  });
+
+  test("createClient: stringifies numeric params, scalar query, and array query", async () => {
+    const app = prince();
+    app.get("/items/:id", (req) => ({
+      id: req.params!.id,
+      page: req.query?.get("page") ?? null,
+      tags: req.query?.getAll("tag") ?? [],
+    }));
+
+    const server = Bun.serve({
+      port: 0,
+      fetch: app.fetch.bind(app),
+    });
+    const base = `http://localhost:${server.port}`;
+
+    const contract = defineContract({
+      "GET /items/:id": {
+        params: { id: 0 },
+        query: { page: 0, tag: [""] },
+        response: { id: "", page: "" as string | null, tags: [""] },
+      },
+    });
+    const client = createClient<typeof contract>(base);
+
+    const data = await client.get("/items/:id", {
+      params: { id: 42 },
+      query: { page: 2, tag: ["a", "b"] },
+    });
+
+    expect(data).toEqual({ id: "42", page: "2", tags: ["a", "b"] });
 
     server.stop();
   });
@@ -5262,5 +5295,147 @@ describe("Regression - medium hardening", () => {
     expect(body).toContain("event: custom\n");
     expect(body).toContain("id: 7\n");
     expect(body).toContain('data: {"tick":1}\n\n');
+  });
+});
+
+describe("Typed routes - schema validation", () => {
+  test("app.get parses params and query before the handler", async () => {
+    const app = prince();
+    app.get("/users/:id", {
+      schema: {
+        params: z.object({ id: z.string().regex(/^\d+$/) }),
+        query: z.object({ page: z.coerce.number().int().min(1) }),
+        response: z.object({ id: z.string(), page: z.number() }),
+      },
+    }, (req) => ({ id: req.params.id, page: req.query.page }));
+
+    const res = await app.fetch(new Request("http://localhost/users/42?page=2"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ id: "42", page: 2 });
+  });
+
+  test("invalid params and query return 400 with details", async () => {
+    const app = prince();
+    app.get("/users/:id", {
+      schema: {
+        params: z.object({ id: z.string().regex(/^\d+$/) }),
+        query: z.object({ page: z.coerce.number().int().min(1) }),
+      },
+    }, (req) => ({ id: req.params.id, page: req.query.page }));
+
+    const badParam = await app.fetch(new Request("http://localhost/users/abc?page=2"));
+    expect(badParam.status).toBe(400);
+    const paramBody = await badParam.json();
+    expect(paramBody.error).toBe("Validation failed");
+    expect(paramBody.details.some((d: any) => d.path === "id")).toBe(true);
+
+    const badQuery = await app.fetch(new Request("http://localhost/users/42?page=0"));
+    expect(badQuery.status).toBe(400);
+    const queryBody = await badQuery.json();
+    expect(queryBody.details.some((d: any) => d.path === "page")).toBe(true);
+  });
+
+  test("typed post validates body, including a missing body", async () => {
+    const app = prince();
+    app.post("/items", {
+      schema: { body: z.object({ name: z.string(), qty: z.number().int().positive() }) },
+    }, (req) => ({ name: req.parsedBody.name, qty: req.parsedBody.qty }));
+
+    const ok = await app.fetch(new Request("http://localhost/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Pen", qty: 2 }),
+    }));
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ name: "Pen", qty: 2 });
+
+    const invalid = await app.fetch(new Request("http://localhost/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Pen", qty: 0 }),
+    }));
+    expect(invalid.status).toBe(400);
+    expect((await invalid.json()).details.some((d: any) => d.path === "qty")).toBe(true);
+
+    const missing = await app.fetch(new Request("http://localhost/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+    }));
+    expect(missing.status).toBe(400);
+  });
+
+  test("typed routes still support route middleware", async () => {
+    const app = prince();
+    const seen: string[] = [];
+    const tag = (req: any, next: any) => {
+      seen.push("middleware");
+      return next();
+    };
+
+    app.post("/guarded", {
+      schema: { body: z.object({ ok: z.boolean() }) },
+    }, tag, (req) => {
+      seen.push("handler");
+      return { ok: req.parsedBody.ok };
+    });
+
+    const res = await app.fetch(new Request("http://localhost/guarded", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: true }),
+    }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(seen).toEqual(["middleware", "handler"]);
+  });
+
+  test("group and app.route support typed options", async () => {
+    const app = prince();
+    app.group("/api", (r) => {
+      r.get("/things/:id", {
+        schema: { params: z.object({ id: z.string().uuid() }) },
+      }, (req) => ({ id: req.params.id }));
+    });
+    app.route("POST", "/things", {
+      schema: { body: z.object({ label: z.string() }) },
+    }, (req) => ({ label: req.parsedBody.label }));
+
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const groupRes = await app.fetch(new Request(`http://localhost/api/things/${id}`));
+    expect(groupRes.status).toBe(200);
+    expect(await groupRes.json()).toEqual({ id });
+
+    const badGroupRes = await app.fetch(new Request("http://localhost/api/things/nope"));
+    expect(badGroupRes.status).toBe(400);
+
+    const routeRes = await app.fetch(new Request("http://localhost/things", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ label: "Box" }),
+    }));
+    expect(routeRes.status).toBe(200);
+    expect(await routeRes.json()).toEqual({ label: "Box" });
+  });
+
+  test("openapi().route validates query and params at runtime", async () => {
+    const app = prince();
+    const api = app.openapi({ title: "Typed API", version: "1.0.0" });
+    api.route("GET", "/search/:kind", {
+      summary: "Search",
+      schema: {
+        params: z.object({ kind: z.enum(["users", "posts"]) }),
+        query: z.object({ q: z.string().min(1) }),
+      },
+    }, (req) => ({ kind: req.params.kind, q: req.query.q }));
+
+    const ok = await app.fetch(new Request("http://localhost/search/users?q=alice"));
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ kind: "users", q: "alice" });
+
+    const bad = await app.fetch(new Request("http://localhost/search/comments?q=alice"));
+    expect(bad.status).toBe(400);
+
+    const missing = await app.fetch(new Request("http://localhost/search/users"));
+    expect(missing.status).toBe(400);
   });
 });

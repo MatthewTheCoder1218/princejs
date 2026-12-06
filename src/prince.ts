@@ -8,12 +8,9 @@ type Next = () => Promise<Response>;
 type Middleware = (req: PrinceRequest, next: Next) => Promise<Response | undefined> | Response | undefined;
 type HandlerResult = Response | Record<string, any> | string | Uint8Array;
 
-export interface PrinceRequest extends Request {
-  parsedBody?: any;
+interface PrinceRequestExtras {
   files?: Record<string, File>;
   user?: any;
-  params?: Record<string, string>;
-  query?: URLSearchParams;
   session?: any;
   apiKey?: string;
   sseSend?: (data: any, event?: string, id?: string) => void;
@@ -23,7 +20,14 @@ export interface PrinceRequest extends Request {
   cookies?: Record<string, string>;
   ip?: string;
   id?: string;
+  abort?: () => void;
   [key: string]: any;
+}
+
+export interface PrinceRequest extends Request, PrinceRequestExtras {
+  parsedBody?: any;
+  params?: Record<string, string>;
+  query?: URLSearchParams;
 }
 
 // Lifecycle hooks
@@ -440,19 +444,83 @@ export interface RouteSchema {
   body?: z.ZodTypeAny;
   /** Zod schema for query parameters — written into the OpenAPI spec */
   query?: z.ZodObject<any>;
+  params?: z.ZodObject<any>;
   /** Zod schema for the response body — written into the OpenAPI spec */
   response?: z.ZodTypeAny;
 }
 
-export interface RouteOperation {
+export type Infer<T> = T extends z.ZodTypeAny ? z.infer<T> : unknown;
+
+export type InferBody<S extends RouteSchema> =
+  S["body"] extends z.ZodTypeAny ? z.infer<S["body"]> : unknown;
+
+export type InferQuery<S extends RouteSchema> =
+  S["query"] extends z.ZodTypeAny ? z.infer<S["query"]> : URLSearchParams;
+
+export type InferParams<S extends RouteSchema> =
+  S["params"] extends z.ZodTypeAny ? z.infer<S["params"]> : Record<string, string>;
+
+export type InferResponse<S extends RouteSchema> =
+  S["response"] extends z.ZodTypeAny ? z.infer<S["response"]> : unknown;
+
+export type SchemaRequest<S extends RouteSchema = {}> = Request &
+  PrinceRequestExtras & {
+    parsedBody: InferBody<S>;
+    query: InferQuery<S>;
+    params: InferParams<S>;
+  };
+
+export type SchemaHandlerResult<S extends RouteSchema> =
+  S["response"] extends z.ZodTypeAny ? z.infer<S["response"]> | Response : HandlerResult;
+
+export type SchemaHandler<S extends RouteSchema = {}> = (
+  req: SchemaRequest<S>
+) => SchemaHandlerResult<S> | Promise<SchemaHandlerResult<S>>;
+
+export type RouteMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS";
+
+export interface TypedRouteOptions<S extends RouteSchema = RouteSchema> {
+  schema: S;
+}
+
+export interface RouteOperation<S extends RouteSchema = RouteSchema> {
   summary?: string;
   description?: string;
   tags?: string[];
   /** Attach Zod schemas to auto-generate request/response models in Scalar */
-  schema?: RouteSchema;
+  schema?: S;
   responses?: Record<string, unknown>;
   [key: string]: unknown;
 }
+
+export interface OpenAPIRouter extends OpenAPIBuilder {
+  route<S extends RouteSchema>(
+    method: string,
+    path: string,
+    operation: RouteOperation<S>,
+    ...args: [...Middleware[], SchemaHandler<S>]
+  ): OpenAPIRouter;
+}
+
+const validationResponse = (
+  issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>
+): Response =>
+  new Response(
+    JSON.stringify({
+      error: "Validation failed",
+      details: issues.map((e) => ({
+        path: e.path.join("."),
+        message: e.message,
+      })),
+    }),
+    {
+      status: 400,
+      headers: { "Content-Type": "application/json" },
+    }
+  );
+
+const isRouteOptions = (value: unknown): value is TypedRouteOptions<RouteSchema> =>
+  typeof value === "object" && value !== null && "schema" in value;
 
 // guard() — apply body validation to a group of routes.
 // Use as shared middleware in app.group():
@@ -466,12 +534,20 @@ export function guard(schema: { body?: z.ZodTypeAny }): Middleware {
 
 // GroupRouter — returned by app.group(), scoped to the prefix
 export interface GroupRouter {
-  get(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
-  post(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
-  put(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
-  patch(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
-  delete(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
-  options(path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
+  get(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  get<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  post(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  post<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  put(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  put<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  patch(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  patch<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  delete(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  delete<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  options(path: string, ...args: [...Middleware[], RouteHandler]): GroupRouter;
+  options<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
+  route(method: string, path: string, ...args: (RouteHandler | Middleware)[]): GroupRouter;
+  route<S extends RouteSchema>(method: RouteMethod, path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): GroupRouter;
 }
 
 export class Prince {
@@ -600,12 +676,33 @@ export class Prince {
   }
 
   // ROUTING API - with optional route-level middleware
-  get(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("GET", path, args); }
-  post(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("POST", path, args); }
-  put(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("PUT", path, args); }
-  delete(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("DELETE", path, args); }
-  patch(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("PATCH", path, args); }
-  options(path: string, ...args: (RouteHandler | Middleware)[]) { return this.add("OPTIONS", path, args); }
+  get(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  get<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  get(path: string, ...args: any[]): this { return this.addWithSchema("GET", path, args); }
+
+  post(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  post<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  post(path: string, ...args: any[]): this { return this.addWithSchema("POST", path, args); }
+
+  put(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  put<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  put(path: string, ...args: any[]): this { return this.addWithSchema("PUT", path, args); }
+
+  delete(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  delete<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  delete(path: string, ...args: any[]): this { return this.addWithSchema("DELETE", path, args); }
+
+  patch(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  patch<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  patch(path: string, ...args: any[]): this { return this.addWithSchema("PATCH", path, args); }
+
+  options(path: string, ...args: [...Middleware[], RouteHandler]): this;
+  options<S extends RouteSchema>(path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  options(path: string, ...args: any[]): this { return this.addWithSchema("OPTIONS", path, args); }
+
+  route(method: string, path: string, ...args: [...Middleware[], RouteHandler]): this;
+  route<S extends RouteSchema>(method: RouteMethod, path: string, options: TypedRouteOptions<S>, ...args: [...Middleware[], SchemaHandler<S>]): this;
+  route(method: string, path: string, ...args: any[]): this { return this.addWithSchema(method, path, args); }
 
   /**
    * Group routes under a shared prefix and optional shared middleware.
@@ -622,22 +719,22 @@ export class Prince {
    *   r.get("/stats", () => ({ ok: true }));          // → GET /admin/stats
    * });
    */
-  group(prefix: string, ...args: any[]) {
-    // Last arg is always the callback, rest are shared middlewares
-    const cb: (router: GroupRouter) => void = args[args.length - 1];
-    const sharedMw: Middleware[] = args.slice(0, -1);
+  group(prefix: string, ...args: [...Middleware[], (router: GroupRouter) => void]): this {
+    const cb = args[args.length - 1] as (router: GroupRouter) => void;
+    const sharedMw = args.slice(0, -1) as Middleware[];
     if (!prefix.startsWith("/")) prefix = "/" + prefix;
     if (prefix.endsWith("/")) prefix = prefix.slice(0, -1);
 
     const self = this;
     // GroupRouter wraps each method call to prepend the prefix and shared mw
     const router: GroupRouter = {
-      get:     (p, ...a) => { self.add("GET",     prefix + p, sharedMw.concat(a as any)); return router; },
-      post:    (p, ...a) => { self.add("POST",    prefix + p, sharedMw.concat(a as any)); return router; },
-      put:     (p, ...a) => { self.add("PUT",     prefix + p, sharedMw.concat(a as any)); return router; },
-      patch:   (p, ...a) => { self.add("PATCH",   prefix + p, sharedMw.concat(a as any)); return router; },
-      delete:  (p, ...a) => { self.add("DELETE",  prefix + p, sharedMw.concat(a as any)); return router; },
-      options: (p, ...a) => { self.add("OPTIONS", prefix + p, sharedMw.concat(a as any)); return router; },
+      get:     (p: string, ...a: any[]) => { self.addWithSchema("GET",     prefix + p, a, sharedMw); return router; },
+      post:    (p: string, ...a: any[]) => { self.addWithSchema("POST",    prefix + p, a, sharedMw); return router; },
+      put:     (p: string, ...a: any[]) => { self.addWithSchema("PUT",     prefix + p, a, sharedMw); return router; },
+      patch:   (p: string, ...a: any[]) => { self.addWithSchema("PATCH",   prefix + p, a, sharedMw); return router; },
+      delete:  (p: string, ...a: any[]) => { self.addWithSchema("DELETE",  prefix + p, a, sharedMw); return router; },
+      options: (p: string, ...a: any[]) => { self.addWithSchema("OPTIONS", prefix + p, a, sharedMw); return router; },
+      route:   (method: string, p: string, ...a: any[]) => { self.addWithSchema(method, prefix + p, a, sharedMw); return router; },
     };
     cb(router);
     return this;
@@ -646,6 +743,61 @@ export class Prince {
   ws(path: string, handlers: WebSocketHandler) {
     this.wsRoutes[path] = handlers;
     return this;
+  }
+
+  private addWithSchema(method: string, path: string, args: any[], prefix: Middleware[] = []) {
+    const [first, ...rest] = args;
+
+    if (!isRouteOptions(first)) {
+      return this.add(method, path, [...prefix, ...args] as (RouteHandler | Middleware)[]);
+    }
+
+    const handler = rest[rest.length - 1];
+    if (typeof handler !== "function") {
+      throw new Error(`route() requires a handler for ${method.toUpperCase()} ${path}`);
+    }
+
+    const middlewares = rest.slice(0, -1) as Middleware[];
+    return this.add(method, path, [
+      ...prefix,
+      ...middlewares,
+      this.wrapSchemaHandler(first.schema, handler as SchemaHandler<RouteSchema>),
+    ]);
+  }
+
+  private wrapSchemaHandler<S extends RouteSchema>(
+    schema: S | undefined,
+    handler: SchemaHandler<S>
+  ): RouteHandler {
+    if (!schema) return handler as unknown as RouteHandler;
+
+    return async (req) => {
+      if (schema.body) {
+        const result = schema.body.safeParse(req.parsedBody);
+        if (!result.success) return validationResponse(result.error.issues);
+        req.parsedBody = result.data;
+        Object.defineProperty(req, "body", {
+          value: result.data,
+          writable: true,
+          configurable: true,
+        });
+      }
+
+      if (schema.query) {
+        const raw = Object.fromEntries(new URL(req.url).searchParams);
+        const result = schema.query.safeParse(raw);
+        if (!result.success) return validationResponse(result.error.issues);
+        (req as any).query = result.data;
+      }
+
+      if (schema.params) {
+        const result = schema.params.safeParse(req.params ?? {});
+        if (!result.success) return validationResponse(result.error.issues);
+        req.params = result.data as Record<string, string>;
+      }
+
+      return handler(req as SchemaRequest<S>) as unknown as HandlerResult;
+    };
   }
 
   private add(method: string, path: string, args: (RouteHandler | Middleware)[]) {
@@ -1214,7 +1366,7 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
     info: { title: string; version: string },
     docsPath = "/docs",
     scalarOptions: ScalarOptions = {}
-  ): OpenAPIBuilder & { route: (method: string, path: string, operation: Record<string, unknown>, ...args: (RouteHandler | Middleware)[]) => OpenAPIBuilder } {
+  ): OpenAPIRouter {
     const builder = buildOpenAPI(info);
 
     // Convert Prince path params (:id) to OpenAPI format ({id})
@@ -1238,25 +1390,24 @@ async handleFetch(req: Request, pathname?: string): Promise<Response> {
 
     // Augment builder with a schema-aware route() method that syncs both sides
     const self = this;
-    (builder as any).route = function (
+    (builder as any).route = function <S extends RouteSchema>(
       method: string,
       path: string,
-      operation: RouteOperation,
-      ...args: (RouteHandler | Middleware)[]
+      operation: RouteOperation<S>,
+      ...args: [...Middleware[], SchemaHandler<S>]
     ) {
       if (typeof args[args.length - 1] !== "function") {
         throw new Error(`openapi().route() requires a handler for ${method.toUpperCase()} ${path}`);
       }
       const m = method.toUpperCase();
       const { schema, responses: manualResponses, ...operationRest } = operation;
+      const handler = args[args.length - 1] as SchemaHandler<S>;
+      const middlewares = args.slice(0, -1) as Middleware[];
 
-      // --- 1. Auto-wire validate() middleware from schema.body ---
-      const middlewares: (RouteHandler | Middleware)[] = [];
-      if (schema?.body) {
-        middlewares.push(validate(schema.body) as Middleware);
-      }
-      middlewares.push(...args);
-      self.add(m, path, middlewares);
+      self.add(m, path, [
+        ...middlewares,
+        self.wrapSchemaHandler(schema, handler),
+      ]);
 
       // --- 2. Build OpenAPI spec entry ---
       const oaPath = toOpenAPIPath(path);

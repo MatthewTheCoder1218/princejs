@@ -1,3 +1,5 @@
+import type { z } from "zod";
+
 /**
  * princejs/client - End-to-end type-safe API client
  *
@@ -28,18 +30,24 @@
 
 /** A single route in the API contract. Key format: "METHOD /path/:param" */
 export interface RouteDef {
-  /** Path params (e.g. { id: string } for /users/:id) */
-  params?: Record<string, string>;
-  /** Query params shape (optional, for type hints) */
-  query?: Record<string, string>;
-  /** Request body for POST/PUT/PATCH */
+  /** Path params object or Zod schema (e.g. z.object({ id: z.string() })) */
+  params?: Record<string, string> | z.ZodTypeAny;
+  /** Query params object or Zod schema */
+  query?: Record<string, string> | z.ZodTypeAny;
+  /** Request body for POST/PUT/PATCH (type or Zod schema) */
   body?: unknown;
-  /** Response type (default: unknown) */
+  /** Response type or Zod schema (default: unknown) */
   response?: unknown;
 }
 
 /** API contract: maps "METHOD /path" to route definition */
 export type PrinceApiContract = Record<string, RouteDef>;
+
+/** Infer a field from a contract entry, unwrapping Zod schemas. */
+export type ClientField<T> = T extends z.ZodTypeAny ? z.infer<T> : T;
+
+/** Define a contract while preserving Zod schema output types. */
+export const defineContract = <const C extends PrinceApiContract>(contract: C): C => contract;
 
 // --- Type helpers ---
 
@@ -59,47 +67,67 @@ type DefFor<C extends PrinceApiContract, K extends keyof C> = C[K] extends Route
   ? C[K]
   : never;
 
+/** Field type from route def, unwrapping Zod schemas. */
+type FieldType<D, K extends PropertyKey, Fallback> = K extends keyof D
+  ? ClientField<D[K]>
+  : Fallback;
+
 /** Response type from route def */
-type ResponseType<D> = D extends { response?: infer R } ? R : unknown;
+type ResponseType<D> = FieldType<D, "response", unknown>;
 
 /** Params type from route def */
-type ParamsType<D> = D extends { params?: infer P } ? P : Record<string, never>;
+type ParamsType<D> = FieldType<D, "params", never>;
 
 /** Body type from route def */
-type BodyType<D> = D extends { body?: infer B } ? B : undefined;
+type BodyType<D> = FieldType<D, "body", undefined>;
+
+/** Query type from route def */
+type QueryType<D> = FieldType<D, "query", Record<string, string>>;
+
+/** Params required only when the contract declares them. */
+type ParamsOpts<D> = "params" extends keyof D
+  ? { params: ParamsType<D> }
+  : { params?: never };
 
 /** Options for GET/DELETE (params, query) */
-type GetOpts<D> = ParamsType<D> extends Record<string, never>
-  ? { params?: never; query?: Record<string, string> }
-  : { params: ParamsType<D>; query?: Record<string, string> };
+type GetOpts<D> = ParamsOpts<D> & { query?: QueryType<D> };
 
 /** Options for POST/PUT/PATCH */
-type MutateOpts<D> = ParamsType<D> extends Record<string, never>
-  ? { body: BodyType<D>; query?: Record<string, string> }
-  : { params: ParamsType<D>; body: BodyType<D>; query?: Record<string, string> };
+type MutateOpts<D> = ParamsOpts<D> &
+  ("body" extends keyof D ? { body: BodyType<D> } : { body?: BodyType<D> }) & {
+    query?: QueryType<D>;
+  };
 
 // --- Runtime helpers ---
 
-function buildPath(pattern: string, params?: Record<string, string>): string {
+function buildPath(pattern: string, params?: Record<string, unknown>): string {
   if (!params) return pattern;
   const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   let out = pattern;
   for (const [k, v] of Object.entries(params)) {
     // Only replace `:param` when it's a full path segment placeholder (followed
     // by "/", "?", "#", or end) — so `:id` never corrupts a literal `:id2`.
-    out = out.replace(new RegExp(`:${escapeRegExp(k)}(?=[/?#]|$)`, "g"), encodeURIComponent(v));
+    out = out.replace(
+      new RegExp(`:${escapeRegExp(k)}(?=[/?#]|$)`, "g"),
+      encodeURIComponent(String(v))
+    );
   }
   return out;
 }
 
-function buildUrl(base: string, path: string, query?: Record<string, string>): string {
+function buildUrl(base: string, path: string, query?: Record<string, unknown>): string {
   // Join manually so a base path prefix (e.g. https://x/api + /users) is kept;
   // `new URL(path, base)` would drop "/api".
   const root = base.replace(/\/$/, "");
   const url = new URL(root + (path.startsWith("/") ? path : `/${path}`));
   if (query) {
     for (const [k, v] of Object.entries(query)) {
-      url.searchParams.set(k, v);
+      if (v === undefined || v === null) continue;
+      if (Array.isArray(v)) {
+        for (const item of v) url.searchParams.append(k, String(item));
+      } else {
+        url.searchParams.set(k, String(v));
+      }
     }
   }
   return url.toString();
@@ -151,8 +179,10 @@ export function createClient<C extends PrinceApiContract>(
     opts?: GetOpts<DefFor<C, K>>
   ): Promise<ResponseType<DefFor<C, K>>> => {
     const def = {} as RouteDef;
-    const params = opts && "params" in opts ? opts.params : undefined;
-    const query = opts?.query;
+    const params = opts && "params" in opts
+      ? (opts.params as Record<string, unknown> | undefined)
+      : undefined;
+    const query = opts?.query as Record<string, unknown> | undefined;
     const builtPath = buildPath(path, params);
     const url = buildUrl(base, builtPath, query);
     return fetchJson(url, init);
@@ -162,9 +192,11 @@ export function createClient<C extends PrinceApiContract>(
     path: PathFromKey<K>,
     opts: MutateOpts<DefFor<C, K>>
   ): Promise<ResponseType<DefFor<C, K>>> => {
-    const params = opts && "params" in opts ? opts.params : undefined;
+    const params = opts && "params" in opts
+      ? (opts.params as Record<string, unknown> | undefined)
+      : undefined;
     const body = opts && "body" in opts ? opts.body : undefined;
-    const query = opts?.query;
+    const query = opts?.query as Record<string, unknown> | undefined;
     const builtPath = buildPath(path, params);
     const url = buildUrl(base, builtPath, query);
     return fetchJson(url, {
@@ -178,9 +210,11 @@ export function createClient<C extends PrinceApiContract>(
     path: PathFromKey<K>,
     opts: MutateOpts<DefFor<C, K>>
   ): Promise<ResponseType<DefFor<C, K>>> => {
-    const params = opts && "params" in opts ? opts.params : undefined;
+    const params = opts && "params" in opts
+      ? (opts.params as Record<string, unknown> | undefined)
+      : undefined;
     const body = opts && "body" in opts ? opts.body : undefined;
-    const query = opts?.query;
+    const query = opts?.query as Record<string, unknown> | undefined;
     const builtPath = buildPath(path, params);
     const url = buildUrl(base, builtPath, query);
     return fetchJson(url, {
@@ -194,9 +228,11 @@ export function createClient<C extends PrinceApiContract>(
     path: PathFromKey<K>,
     opts: MutateOpts<DefFor<C, K>>
   ): Promise<ResponseType<DefFor<C, K>>> => {
-    const params = opts && "params" in opts ? opts.params : undefined;
+    const params = opts && "params" in opts
+      ? (opts.params as Record<string, unknown> | undefined)
+      : undefined;
     const body = opts && "body" in opts ? opts.body : undefined;
-    const query = opts?.query;
+    const query = opts?.query as Record<string, unknown> | undefined;
     const builtPath = buildPath(path, params);
     const url = buildUrl(base, builtPath, query);
     return fetchJson(url, {
@@ -210,8 +246,10 @@ export function createClient<C extends PrinceApiContract>(
     path: PathFromKey<K>,
     opts?: GetOpts<DefFor<C, K>>
   ): Promise<ResponseType<DefFor<C, K>>> => {
-    const params = opts && opts.params ? opts.params : undefined;
-    const query = opts?.query;
+    const params = opts && opts.params
+      ? (opts.params as Record<string, unknown>)
+      : undefined;
+    const query = opts?.query as Record<string, unknown> | undefined;
     const builtPath = buildPath(path, params);
     const url = buildUrl(base, builtPath, query);
     return fetchJson(url, { ...init, method: "DELETE" });
