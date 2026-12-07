@@ -2,6 +2,12 @@
 
 All notable changes to PrinceJS are documented here.
 
+## [2.6.1] - 2026-12-07
+
+### Changed
+
+- README is now a concise overview; the detailed feature guide, recipes, and benchmark methodology moved to `docs/`.
+
 ## [2.6.0] - 2026-12-06
 
 ### Added
