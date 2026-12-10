@@ -149,6 +149,7 @@ Ready to build? Jump to the [recipes](https://github.com/MatthewTheCoder1218/pri
 - [Feature guide](https://github.com/MatthewTheCoder1218/princejs/blob/main/docs/guide.md) — JSX/SSR, CORS, cookies, sessions, CSRF, rate limits, static files, streaming, SSE, WebSockets, OpenAPI, plugins, hooks, adapters, and a full example.
 - [Recipes](https://github.com/MatthewTheCoder1218/princejs/blob/main/docs/recipes.md) — SQLite CRUD, JWT auth, and WebSockets/upload.
 - [Benchmarks](https://github.com/MatthewTheCoder1218/princejs/blob/main/docs/benchmarks.md) — method, raw numbers, and how to reproduce.
+- [What's new since 1.x](https://github.com/MatthewTheCoder1218/princejs/blob/main/docs/whats-new-since-1x.md) — the short upgrade summary for anyone who tried PrinceJS around v1.7/v1.8.
 
 ---
 
