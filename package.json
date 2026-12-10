@@ -1,6 +1,6 @@
 {
   "name": "princejs",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "An easy, fast Bun backend framework with schema-typed routes, OpenAPI, and a type-safe client — built by a 14-year-old developer (started at 13).",
   "main": "dist/prince.js",
   "types": "dist/prince.d.ts",

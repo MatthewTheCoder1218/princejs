@@ -2,6 +2,12 @@
 
 All notable changes to PrinceJS are documented here.
 
+## [2.6.2] - 2026-12-10
+
+### Added
+
+- `docs/whats-new-since-1x.md` — an upgrade summary for users coming from 1.x, linked from the README documentation section.
+
 ## [2.6.1] - 2026-12-07
 
 ### Changed
